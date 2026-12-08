@@ -3,10 +3,11 @@ import os
 import secrets
 from pathlib import Path
 
-from flask import Blueprint, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, jsonify, redirect, render_template, request, send_file, session, url_for
 
 from .. import timemachine as tm
 from ..execution_pool import pool_manager as exam
+from ..process_review import progsnap_export, review_flags
 from ..variants import valid_id
 
 template_dir = str(Path(__file__).resolve().parents[2] / "frontend_admin")
@@ -114,7 +115,7 @@ def playback(exam_id, student_no, question_id=None):
             })
     if question_id is not None:
         return jsonify(frames=grouped.get(question_id, []))
-    return jsonify(questions=grouped)
+    return jsonify(questions=grouped, flags=review_flags(records))
 
 
 @admin_bp.post("/exam/<exam_id>/tests")
@@ -149,6 +150,20 @@ def get_results(exam_id):
     results.update({student: result or {"student_id": student, "grading": "pending"}
                     for student, result in tm.results_for(exam_id).items()})
     return jsonify(list(results.values()))
+
+
+@admin_bp.get("/exam/<exam_id>/progsnap2")
+def export_progsnap2(exam_id):
+    secret = os.getenv("EXAMIDE_RESEARCH_KEY", "")
+    if not valid_id(exam_id) or len(secret) < 32:
+        return jsonify(error="Research export unavailable"), 404
+    with exam.lock:
+        if exam_id == exam.exam_id and exam.exam_state != "ended":
+            return jsonify(error="Export is available after the exam closes"), 409
+        if not tm.participants(exam_id, consenting_only=True):
+            return jsonify(error="No consenting participants"), 404
+        archive = progsnap_export(exam_id, secret)
+    return send_file(archive, download_name=f"{exam_id}-progsnap2.zip", as_attachment=True)
 
 
 @admin_bp.get("/timemachine/status")

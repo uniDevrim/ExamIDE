@@ -7,6 +7,7 @@ from ..variants import question_key, valid_id
 
 client_bp = Blueprint("client_bp", __name__)
 CODE_LIMIT = 64 * 1024
+EVENTS = {"focus_lost", "focus_returned", "copy", "cut", "paste"}
 
 
 def student_id():
@@ -162,3 +163,43 @@ def submit():
         snapshots = tm.load_student_codes(student)
         exam.queue_submission(student, {key: row["code"] for key, row in snapshots.items()})
         return jsonify(message="Submitted successfully", grading="pending"), 202
+
+
+@client_bp.post("/process_event")
+def process_event():
+    student = student_id()
+    data = request.get_json()
+    kind = data.get("kind")
+    if not student or not isinstance(kind, str) or kind not in EVENTS:
+        return jsonify(error="Invalid process event"), 400
+    with exam.lock:
+        if not permit_edit(student, data):
+            return jsonify(error="Exam is inactive or submitted"), 403
+        key = question_key(data.get("question_id"), exam.exam_data["questions"])
+        tm.record_event(exam.exam_id, student, "q" + key if key else None, kind)
+    return "", 204
+
+
+@client_bp.get("/resource/<resource_id>")
+def resource(resource_id):
+    student = student_id()
+    with exam.lock:
+        if not student or not permit_edit(student, request.args):
+            return jsonify(error="Exam is inactive or submitted"), 403
+        resource = exam.exam_data.get("resources", {}).get(resource_id)
+        if resource is None:
+            return jsonify(error="Reference not found"), 404
+        tm.record_event(exam.exam_id, student, resource_id, "reference")
+        return jsonify(title=resource["title"], text=resource["text"])
+
+
+@client_bp.post("/research_consent")
+def research_consent():
+    student = student_id()
+    data = request.get_json()
+    with exam.lock:
+        if (not student or not exam.get_exam_status(student)["research_opt_in"]
+                or data.get("exam_id") != exam.exam_id or type(data.get("consent")) is not bool):
+            return jsonify(error="Invalid or unavailable consent form"), 400
+        tm.set_consent(exam.exam_id, student, data["consent"])
+    return "", 204
