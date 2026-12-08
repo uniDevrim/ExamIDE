@@ -1,0 +1,37 @@
+# ExamIDE proposal implementation
+
+This plan maps the research proposal to the existing Flask, Nginx, SQLite and Docker prototype. Preserve student login, the exam JSON format, administrator controls, playback and the existing language identifiers.
+
+## 1. Isolated execution and grading
+
+- Give every run a single-use container. Keep a bounded warm pool and expose a cold-start mode for comparison. Bound execution concurrency, queue wait, wall time and combined output.
+- Use network-disabled, non-root containers with no Linux capabilities, no new privileges, a read-only root, bounded scratch space, PID and CPU limits, and 128 MiB runtime and 512 MiB compiler profiles. Keep the Docker socket on a separate network and remove privileged mode from its proxy.
+- Preserve Python, C++ and C# and exercise both function and standard-input questions. Compile separately from execution, and transfer only the build artifacts. Feed cases as input while retaining expected values on the Flask side. Distinguish infrastructure failures from student results and compare structured outputs recursively with the proposal's numeric tolerance.
+- Validate the result format and separate it from diagnostic output. The generated function wrapper shares a process with student code, so a descriptor or nonce available inside that process cannot authenticate its behavior. The host must own verdicts, scoring and hidden test expectations. Do not put hidden test results in student responses.
+- Verify container configuration, cleanup, repeated runs, timeouts and mixed public/hidden test grading. Record any Linux-only verification that still needs to run.
+
+## 2. Recovery and offline use
+
+- Restore saved exam state and timing on startup. Persist state transitions before acknowledging them, keep SQLite WAL, and allow NORMAL and FULL synchronous modes with a 30-second busy timeout.
+- Save all changed answers in one request every 10 seconds, including intentional deletions. Preview and playback should continue to work after restart. Keep the current JSONL history usable.
+- Build local assets with locked versions of Monaco, Bootstrap and Bootstrap Icons. Keep runtime browser requests same-origin and use system font fallbacks. Document prebuilding images before disconnecting the lab from the internet.
+- Export approved, consenting participants' snapshots as ProgSnap2 archives with keyed pseudonyms and no direct identity or IP fields. Keep research enablement separate from grading. Run format and synthetic-data checks.
+
+## 3. Exam variants and review
+
+- Add opt-in question shuffling with stable question IDs and deterministic per-student variants. Use constrained integer ranges and explicit templates for question text, test inputs and expected values. Render the identical variant for preview and final grading after refresh or restart.
+- Record clipboard deterrence and tab/focus events during the exam. Pair these events with server-timestamped snapshots to flag block insertions, typing-rate changes and post-focus jumps in the review interface. Keep signals separate from marks and make the initial 100-character and 400-characters-per-minute thresholds configurable or reviewable.
+- Make final grading idempotent and expose per-question points through authenticated instructor results.
+
+## 4. Measurement and pilot
+
+- Prepare reproducible performance runs for cold start, warm single-test and warm batch execution at 10, 30, 60 and 90 clients, with three languages. Use three warm-up runs and 30 measured repeats per cell. Capture errors, median/P95, CPU and memory. On native Linux, compare the results with the proposal's 60-client targets of 3 seconds interpreted and 5 seconds compiled.
+- Compare NORMAL and FULL with 60 autosaving clients. Measure recovery rate, acknowledged snapshot recovery and timing for 30 process crashes and ten VM power-cut simulations per mode. Report the observed loss window and the limits of simulation.
+- Use 40 labeled synthetic coding sessions split between calibration and evaluation. Report precision, recall and F1. On authorized lab hardware, record final grading time and collect the measurements required for bootstrap intervals, Cliff's delta and Holm–Bonferroni correction.
+- The research team owns university approval, consent, data retention and disposal, the 30-person rehearsal, the 60–90-person pilot and publication. Keep these milestones open until the team can document completion.
+
+## Development acceptance
+
+- Run automated backend checks, JavaScript syntax checks and a Docker-based smoke test when an engine is available.
+- Exercise login, start/pause/resume, public preview, save/restore, submission, instructor playback and research export with synthetic identities.
+- Preserve local work outside this implementation. Commit the plan first and implementation changes to the proposal branch. Record which checks ran and which require the Linux lab.
