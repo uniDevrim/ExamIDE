@@ -9,6 +9,7 @@
         let _pbLiveData       = {};       // { "q1": { code, lang, saved_at }, ... }
         let _pbActiveQuestion = null;
         let _pbRefreshInterval = null;
+        let playbackSelection = 0;
 
         // History slider
         let _pbHistoryData    = {};       // { "q1": [{timestamp, code}, ...], ... }
@@ -20,11 +21,15 @@
          * Called by the "İzle" button in the student list.
          */
         async function loadPlayback(studentNo, studentName) {
+            if (!globalExamId) return;
+            _pbStopRefresh();
+            const selection = ++playbackSelection;
             _pbStudentNo   = studentNo;
             _pbStudentName = studentName || studentNo;
-            _pbExamId      = _tmSessionData?.exam_id || (typeof globalExamId !== 'undefined' ? globalExamId : 'exam_001');
+            _pbExamId      = globalExamId;
             _pbLiveData    = {};
             _pbHistoryData = {};
+            _pbHistoryFrames = [];
             _pbActiveQuestion = null;
             _pbHistoryMode = false;
 
@@ -44,20 +49,30 @@
             // Show live mode UI, hide history slider
             _pbSetLiveMode();
 
-            // Fetch live code immediately
-            await _pbFetchLiveCode();
-
-            // Also try to fetch history (may be empty, that's ok)
-            _pbFetchHistory();
+            await Promise.all([_pbFetchLiveCode(), _pbFetchHistory()]);
+            if (selection !== playbackSelection) return;
 
             // Start auto-refresh (3 seconds)
-            _pbStopRefresh();
+            let refreshing = false;
             _pbRefreshInterval = setInterval(async () => {
-                await _pbFetchLiveCode();
-                if (_pbHistoryMode) {
-                    await _pbFetchHistory(true);
+                if (refreshing || selection !== playbackSelection) return;
+                refreshing = true;
+                try {
+                    await _pbFetchLiveCode();
+                    if (selection === playbackSelection && _pbHistoryMode) await _pbFetchHistory(true);
+                } finally {
+                    refreshing = false;
                 }
             }, 3000);
+        }
+
+        function resetPlayback() {
+            ++playbackSelection;
+            _pbStopRefresh();
+            _pbStudentNo = null;
+            _pbExamId = null;
+            document.getElementById('playbackAccordion').style.display = 'none';
+            document.getElementById('playbackCode').value = '';
         }
 
         function _pbStopRefresh() {
@@ -69,16 +84,21 @@
                 clearInterval(playbackInterval);
                 playbackInterval = null;
             }
+            document.getElementById('playIcon').className = 'bi bi-play-fill';
         }
 
         // ── Live Code (from TimeMachine snapshots — always works) ──────
 
         async function _pbFetchLiveCode() {
             if (!_pbStudentNo) return;
+            const selection = playbackSelection;
+            const query = new URLSearchParams({ exam_id: _pbExamId });
             try {
-                const res = await fetch(`/api/admin/student/${encodeURIComponent(_pbStudentNo)}/live_code`);
+                const res = await fetch(`/api/admin/student/${encodeURIComponent(_pbStudentNo)}/live_code?${query}`);
                 if (!res.ok) return;
-                _pbLiveData = await res.json();
+                const data = await res.json();
+                if (selection !== playbackSelection) return;
+                _pbLiveData = data;
                 _pbRenderTabs();
 
                 // If in live mode, update the code display
@@ -109,11 +129,14 @@
                 _pbActiveQuestion = keys[0];
             }
 
-            tabsEl.innerHTML = keys.map(k => {
-                const active = k === _pbActiveQuestion ? 'active' : '';
-                const label  = k.startsWith('q') ? `Soru ${k.slice(1)}` : k;
-                return `<button class="live-tab-btn ${active}" onclick="_pbSwitchTab('${k}')">${label}</button>`;
-            }).join('');
+            tabsEl.replaceChildren(...keys.map(key => {
+                const button = document.createElement('button');
+                button.className = 'live-tab-btn';
+                button.classList.toggle('active', key === _pbActiveQuestion);
+                button.textContent = key.startsWith('q') ? `Soru ${key.slice(1)}` : key;
+                button.addEventListener('click', () => _pbSwitchTab(key));
+                return button;
+            }));
         }
 
         function _pbSwitchTab(questionId) {
@@ -148,18 +171,18 @@
             if (!_pbStudentNo || !_pbExamId) return;
             const student = _pbStudentNo;
             const exam = _pbExamId;
+            const selection = playbackSelection;
             try {
                 const res = await fetch(`/api/admin/playback/${encodeURIComponent(exam)}/${encodeURIComponent(student)}`);
                 if (!res.ok) return;
                 const data = await res.json();
-                if (student !== _pbStudentNo || exam !== _pbExamId) return;
+                if (selection !== playbackSelection) return;
                 _pbHistoryData = data.questions || {};
                 renderPlaybackFlags(data.flags || []);
+                _pbRenderTabs();
                 if (_pbHistoryMode) {
                     _pbShowHistoryForQuestion(preserveCurrentFrame);
                 }
-                // Update tabs to include any new questions from history
-                _pbRenderTabs();
             } catch (err) {
                 // History not available yet — that's fine
             }

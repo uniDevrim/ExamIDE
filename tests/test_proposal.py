@@ -247,6 +247,8 @@ class ExamFlow(unittest.TestCase):
         self.assertEqual(self.student.get("/api/client/my_codes").json, {})
         self.assertEqual(pool_manager.get_exam_status()["exam"]["exam_id"], "second")
         self.assertIsNotNone(tm.grade_result(EXAM["exam_id"], "12345"))
+        stale = self.admin.get("/api/admin/student/12345/live_code", query_string={"exam_id": EXAM["exam_id"]})
+        self.assertEqual(stale.status_code, 409)
         self.assertEqual(self.admin_post("timemachine/full_reset").status_code, 409)
         self.assertEqual(self.admin_post("end_exam").status_code, 200)
         self.assertEqual(self.admin_post("timemachine/full_reset").json, {"status": "full_reset"})

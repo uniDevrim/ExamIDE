@@ -179,7 +179,12 @@ def timemachine_restore():
 
 @admin_bp.get("/student/<student_no>/live_code")
 def student_live_code(student_no):
-    return jsonify(tm.load_student_codes(student_no))
+    if not valid_id(student_no):
+        return jsonify(error="Invalid student identifier"), 400
+    with exam.lock:
+        if request.args.get("exam_id", exam.exam_id) != exam.exam_id or exam.exam_state == "idle":
+            return jsonify(error="Exam changed"), 409
+        return jsonify(tm.load_student_codes(student_no))
 
 
 @admin_bp.post("/timemachine/reset")

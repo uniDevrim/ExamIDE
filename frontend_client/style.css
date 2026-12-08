@@ -422,6 +422,13 @@ body {
     margin-bottom: 16px;
 }
 
+.question-description,
+.example-content code,
+.example-content .explanation {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 .question-body h5 {
     color: var(--text-primary);
     font-size: 0.95rem;

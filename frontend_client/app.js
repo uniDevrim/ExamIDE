@@ -6,6 +6,7 @@ let currentExamId = null;
 let submitted = false;
 let submittingExamId = null;
 let pendingPreview = null;
+let questionView = 0;
 let hydrated = false;
 let restoring = false;
 let writes = Promise.resolve();
@@ -221,23 +222,24 @@ function switchToQuestion(index) {
 function loadQuestion(index) {
     const q = questions[index];
     if (!q) return;
+    ++questionView;
 
     // Header
     document.getElementById('questionTitle').innerHTML = `
         <span class="question-number">Soru ${index + 1}</span>
-        ${q.title}
+        ${escapeHtml(q.title)}
         <span class="difficulty-badge difficulty-${q.difficulty}">
             ${q.difficulty === 'easy' ? 'Kolay' : q.difficulty === 'medium' ? 'Orta' : 'Zor'}
         </span>
     `;
 
     document.getElementById('questionMeta').innerHTML = `
-        <span><i class="bi bi-tag"></i> ${q.category || 'Fonksiyon'}</span>
-        <span><i class="bi bi-star"></i> ${q.points} Puan</span>
+        <span><i class="bi bi-tag"></i> ${escapeHtml(q.category || 'Fonksiyon')}</span>
+        <span><i class="bi bi-star"></i> ${escapeHtml(q.points)} Puan</span>
     `;
 
     // Body
-    let bodyHTML = `<p>${q.description}</p>`;
+    let bodyHTML = `<p class="question-description">${escapeHtml(q.description)}</p>`;
 
     // Fonksiyon imzası (eğer fonksiyon tabanlı bir soruysa)
     if (q.functionName) {
@@ -249,7 +251,7 @@ function loadQuestion(index) {
                     <i class="bi bi-code-square"></i> Beklenen Fonksiyon İmzası
                 </div>
                 <div style="font-family: monospace; font-size: 0.9rem; color: var(--accent-primary, #6366f1); font-weight: 600;">
-                    <code>${sig}</code>
+                    <code>${escapeHtml(sig)}</code>
                 </div>
             </div>
         `;
@@ -261,9 +263,9 @@ function loadQuestion(index) {
             <div class="example-block">
                 <div class="example-label">Örnek ${i + 1}</div>
                 <div class="example-content">
-                    <div><span class="input-label">${q.functionName ? 'Parametreler:' : 'Girdi:'}</span> <code>${ex.input}</code></div>
-                    <div><span class="output-label">${q.functionName ? 'Dönüş Değeri:' : 'Çıktı:'}</span> <code>${ex.output}</code></div>
-                    ${ex.explanation ? `<div class="explanation">Açıklama: ${ex.explanation}</div>` : ''}
+                    <div><span class="input-label">${q.functionName ? 'Parametreler:' : 'Girdi:'}</span> <code>${escapeHtml(ex.input)}</code></div>
+                    <div><span class="output-label">${q.functionName ? 'Dönüş Değeri:' : 'Çıktı:'}</span> <code>${escapeHtml(ex.output)}</code></div>
+                    ${ex.explanation ? `<div class="explanation">Açıklama: ${escapeHtml(ex.explanation)}</div>` : ''}
                 </div>
             </div>
         `;
@@ -286,7 +288,7 @@ function loadQuestion(index) {
         <div class="constraints-section">
             <h5><i class="bi bi-exclamation-circle"></i> Kısıtlamalar</h5>
             <ul class="constraints-list">
-                ${q.constraints.map(c => `<li>${c}</li>`).join('')}
+                ${q.constraints.map(c => `<li>${escapeHtml(c)}</li>`).join('')}
             </ul>
         </div>
     `;
@@ -437,7 +439,7 @@ async function testCode(event) {
     const language = currentLanguage || document.getElementById('languageSelect').value.toLowerCase();
     const outputElement = document.getElementById('outputBody');
     const panel = document.querySelector('.output-panel');
-    const preview = { examId: currentExamId, question: q };
+    const preview = { examId: currentExamId, view: questionView };
     pendingPreview = preview;
     updateExamControls();
 
@@ -462,7 +464,7 @@ async function testCode(event) {
     });
     writes = save.catch(() => {});
     const stillViewing = () => preview === pendingPreview
-        && currentExamId === examId && questions[currentQuestion] === q;
+        && currentExamId === examId && questionView === preview.view;
     try {
         if (!await save || !stillViewing() || !canEdit()) return;
         const res = await postJson('/api/client/test', {...snapshot, language, already_saved: true});

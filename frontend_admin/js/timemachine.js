@@ -24,10 +24,10 @@
                     const state   = data.session_state || 'idle';
                     const stateLabels = { idle: 'Beklemede', running: 'Devam Ediyor', paused: 'Duraklatılmış', ended: 'Sona Ermiş' };
                     const startAt = data.started_at ? new Date(data.started_at).toLocaleString('tr-TR') : '—';
-                    infoEl.innerHTML = `
-                        <strong>${stateLabels[state] || state}</strong> · ${sc} öğrenci · ${snap} snapshot<br>
-                        Başlangıç: ${startAt}
-                    `;
+                    const badge = document.createElement('strong');
+                    badge.textContent = stateLabels[state] || state;
+                    infoEl.replaceChildren(badge, ` · ${sc} öğrenci · ${snap} snapshot`,
+                                           document.createElement('br'), 'Başlangıç: ' + startAt);
                     overlay.classList.add('visible');
                 }
             } catch(e) {

@@ -22,6 +22,9 @@
            JSON Schema Validator
         ───────────────────────────────────── */
         function validateExamJson(data) {
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                return ['Sınav dosyası bir JSON nesnesi içermelidir.'];
+            }
             const errors = [];
 
             // Üst düzey zorunlu alanlar
@@ -65,6 +68,10 @@
                                 errors.push(`${qLabel}: "test-cases" en az 1 test durumu içermelidir.`);
                             } else {
                                 q['test-cases'].forEach((tc, idx) => {
+                                    if (!tc || typeof tc !== 'object' || Array.isArray(tc)) {
+                                        errors.push(`${qLabel} test-case[${idx}]: geçersiz yapı.`);
+                                        return;
+                                    }
                                     if (tc.input === undefined) errors.push(`${qLabel} test-case[${idx}]: "input" alanı eksik.`);
                                     if (tc.output === undefined && tc.expected === undefined) {
                                         errors.push(`${qLabel} test-case[${idx}]: "output" veya "expected" alanı eksik.`);
@@ -115,9 +122,11 @@
             document.getElementById('jsonErrorSubtitle').textContent =
                 `"${filename}" dosyası beklenen şemaya uymuyor. Lütfen aşağıdaki hataları giderin.`;
             const list = document.getElementById('jsonErrorList');
-            list.innerHTML = errors.map(err =>
-                `<li><i class="bi bi-dot"></i>${err}</li>`
-            ).join('');
+            list.replaceChildren(...errors.map(error => {
+                const item = document.createElement('li');
+                item.textContent = error;
+                return item;
+            }));
             document.getElementById('jsonErrorOverlay').classList.add('visible');
         }
 

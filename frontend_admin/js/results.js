@@ -2,36 +2,47 @@
         // Results & Grading
         // ==========================================
         let allResults = [];
+        let resultsRequest = 0;
 
         function resultText(value) {
             return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         }
 
         async function downloadResearchExport() {
-            if (!globalExamId) return;
-            const response = await fetch('/api/admin/exam/' + encodeURIComponent(globalExamId) + '/progsnap2');
-            if (!response.ok) {
+            const examId = globalExamId;
+            if (!examId) return;
+            try {
+                const response = await fetch('/api/admin/exam/' + encodeURIComponent(examId) + '/progsnap2');
+                if (!response.ok) throw new Error('Export unavailable');
+                const blob = await response.blob();
+                if (examId !== globalExamId) return;
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = examId + '-progsnap2.zip';
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            } catch {
                 showToast('Bu sınav için araştırma dışa aktarımı kullanılamıyor.', 'danger');
-                return;
             }
-            const url = URL.createObjectURL(await response.blob());
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = globalExamId + '-progsnap2.zip';
-            link.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
         }
 
         function loadResults() {
-            if (typeof globalExamId === 'undefined' || !globalExamId) return;
-            fetch(`/api/admin/exam/${globalExamId}/results`)
-                .then(r => r.json())
+            const examId = globalExamId;
+            if (!examId) return;
+            const request = ++resultsRequest;
+            fetch(`/api/admin/exam/${encodeURIComponent(examId)}/results`)
+                .then(r => {
+                    if (!r.ok) throw new Error('Sonuçlar alınamadı');
+                    return r.json();
+                })
                 .then(data => {
+                    if (examId !== globalExamId || request !== resultsRequest) return;
                     allResults = data || [];
                     renderResultsList();
                 })
                 .catch(err => {
-                    showToast('❌ Sonuçlar alınamadı', 'danger');
+                    if (examId === globalExamId && request === resultsRequest) showToast('❌ Sonuçlar alınamadı', 'danger');
                 });
         }
 
@@ -50,7 +61,8 @@
                 <tr>
                     <td><span class="badge bg-secondary">${resultText(r.student_id)}</span></td>
                     <td style="color: var(--text-muted); font-size: 0.9rem;">${resultText(r.submitted_at)}</td>
-                    <td>${r.grading === 'pending' ? 'Puanlanıyor' : r.score === undefined ? '—' : r.score + ' / ' + r.max_points}</td>
+                    <td>${resultText(r.grading === 'pending' ? 'Puanlanıyor' : r.grading === 'needs_review'
+                        ? 'İnceleme gerekli' : r.score === undefined ? '—' : r.score + ' / ' + r.max_points)}</td>
                     <td>
                         <button class="btn btn-sm btn-outline-primary" onclick="viewResultDetail(${i})" ${r.grading === 'pending' ? 'disabled' : ''}>
                             <i class="bi bi-eye"></i> Kodu İncele
@@ -70,6 +82,7 @@
                     <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 5px;">Teslim: ${resultText(r.submitted_at)}</div>
                     ${r.grading_seconds === undefined ? '' :
                         '<div>Değerlendirme süresi ' + resultText(r.grading_seconds) + ' sn</div>'}
+                    ${r.grading === 'needs_review' ? '<div>' + resultText(r.grading_error) + '</div>' : ''}
                 </div>
             `;
 
@@ -135,11 +148,11 @@
                                 <h6 style="margin: 0; color: var(--text-primary);">Soru ${resultText(q.question_id)}</h6>
                                 <span style="font-size: 0.85rem; font-weight: 600; color: ${passedTests === totalTests && totalTests > 0 ? 'var(--accent-success)' : 'var(--accent-danger)'};">
                                     ${passedTests}/${totalTests} Test Başarılı
-                                    ${q.score === undefined ? '' : ' · ' + q.score + ' / ' + q.max_points + ' puan'}
+                                    ${q.score === undefined ? '' : ' · ' + resultText(q.score + ' / ' + q.max_points) + ' puan'}
                                 </span>
                             </div>
                             <div style="padding: 15px; background: var(--bg-editor); overflow-x: auto;">
-                                <pre style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: #d4d4d8;"><code>${q.code ? q.code.replace(/</g, '&lt;').replace(/>/g, '&gt;') : '(Kod yazılmamış)'}</code></pre>
+                                <pre style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: #d4d4d8;"><code>${q.code ? resultText(q.code) : '(Kod yazılmamış)'}</code></pre>
                             </div>
                             <div style="padding: 10px 15px; background: var(--bg-primary); border-top: 1px solid var(--border-color);">
                                 <div style="font-size: 0.8rem; color: var(--text-secondary);">Test Sonuçları:</div>

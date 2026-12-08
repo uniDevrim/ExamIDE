@@ -69,7 +69,13 @@ async function restoreExamState() {
         if (request !== examStatusRequest) return;
 
         examState = status.state;
-        globalExamId = status.exam?.exam_id || null;
+        const examId = status.exam?.exam_id || null;
+        if (globalExamId !== examId) {
+            globalExamId = examId;
+            resetPlayback();
+            allResults = [];
+            renderResultsList();
+        }
         setExamStateBadge(examState);
         updateButtons();
 
