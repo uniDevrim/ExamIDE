@@ -14,26 +14,32 @@ Tablolar:
 import sqlite3
 import os
 import threading
+import json
+import logging
+from contextlib import closing
 from datetime import datetime, timezone
 
-DB_PATH = os.path.join("grader", "timemachine.db")
+DB_PATH = os.getenv("EXAMIDE_DB_PATH", os.path.join("grader", "timemachine.db"))
 
 _lock = threading.Lock()
 
 
 def _get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    mode = os.getenv("EXAMIDE_SQLITE_SYNC", "FULL").upper()
+    if mode not in {"NORMAL", "FULL"}:
+        raise ValueError("EXAMIDE_SQLITE_SYNC must be NORMAL or FULL")
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")   # concurrent read + write
-    conn.execute("PRAGMA synchronous=NORMAL")  # hız / güvenlik dengesi
+    conn.execute(f"PRAGMA synchronous={mode}")
     return conn
 
 
 def init_db():
     """Uygulama başlangıcında tabloları oluşturur (varsa dokunmaz)."""
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     with _lock:
         conn = _get_conn()
+        conn.execute("PRAGMA journal_mode=WAL")
         with conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS exam_session (
@@ -79,6 +85,30 @@ def init_db():
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_snapshot_uniq
                     ON code_snapshots (student_no, question_id);
+
+                CREATE TABLE IF NOT EXISTS process_log (
+                    id INTEGER PRIMARY KEY,
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
+                    question_id TEXT, timestamp TEXT NOT NULL,
+                    kind TEXT NOT NULL, code TEXT, language TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_process_student
+                    ON process_log (exam_id, student_no, id);
+
+                CREATE TABLE IF NOT EXISTS participants (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (exam_id, student_no)
+                );
+                CREATE TABLE IF NOT EXISTS exams (
+                    exam_id TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS grade_jobs (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
+                    work TEXT NOT NULL, result TEXT,
+                    retry_after REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (exam_id, student_no)
+                );
             """)
         conn.close()
 
@@ -90,6 +120,8 @@ def save_exam_session(
     started_at,        # datetime | None
     paused_at,         # datetime | None
     total_paused_secs: float,
+    new_exam=False,
+    submissions=(),
 ):
     """pool_manager'ın exam state'ini DB'ye yazar."""
     now_str = datetime.now(timezone.utc).isoformat()
@@ -99,7 +131,10 @@ def save_exam_session(
 
     with _lock:
         conn = _get_conn()
-        with conn:
+        with closing(conn), conn:
+            if new_exam:
+                conn.execute("INSERT INTO exams VALUES (?)", (exam_id,))
+                conn.execute("DELETE FROM code_snapshots")
             conn.execute("""
                 INSERT INTO exam_session
                     (id, exam_id, state, language, exam_data_json,
@@ -118,7 +153,9 @@ def save_exam_session(
                 exam_id, state, language, exam_data_json,
                 fmt(started_at), fmt(paused_at), total_paused_secs, now_str
             ))
-        conn.close()
+            conn.executemany("""
+                INSERT OR IGNORE INTO grade_jobs (exam_id, student_no, work) VALUES (?, ?, ?)
+            """, ((exam_id, student, json.dumps(work)) for student, work in submissions))
 
 
 def load_exam_session():
@@ -234,6 +271,142 @@ def save_code_snapshot(student_no: str, question_id: str,
         conn.close()
 
 
+def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True):
+    timestamp = datetime.now(timezone.utc).isoformat()
+    mirrored = []
+    with _lock, closing(_get_conn()) as conn:
+        with conn:
+            for question_id, code in answers.items():
+                if update_latest:
+                    cursor = conn.execute("""
+                        INSERT INTO code_snapshots (student_no, question_id, code, lang, saved_at, trigger)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(student_no, question_id) DO UPDATE SET
+                            code = excluded.code, lang = excluded.lang,
+                            saved_at = excluded.saved_at, trigger = excluded.trigger
+                        WHERE code_snapshots.code != excluded.code OR excluded.trigger != 'autosave'
+                    """, (student_no, question_id, code, language, timestamp, trigger))
+                    if not cursor.rowcount:
+                        continue
+                conn.execute("""
+                    INSERT INTO process_log (exam_id, student_no, question_id, timestamp, kind, code, language)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (exam_id, student_no, question_id, timestamp, trigger, code, language))
+                mirrored.append({"timestamp": timestamp, "question_id": question_id,
+                                 "code": code, "language": language, "kind": trigger})
+        for row in mirrored:
+            append_history(exam_id, student_no, row)
+
+
+def record_event(exam_id, student_no, question_id, kind):
+    timestamp = datetime.now(timezone.utc).isoformat()
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("""
+            INSERT INTO process_log (exam_id, student_no, question_id, timestamp, kind)
+            VALUES (?, ?, ?, ?, ?)
+        """, (exam_id, student_no, question_id, timestamp, kind))
+
+
+def process_history(exam_id, student_no):
+    with _lock, closing(_get_conn()) as conn:
+        rows = conn.execute("""
+            SELECT timestamp, question_id, kind, code, language
+            FROM process_log WHERE exam_id = ? AND student_no = ? ORDER BY id
+        """, (exam_id, student_no)).fetchall()
+    path = os.path.join(os.path.dirname(DB_PATH), "history", exam_id, student_no + ".jsonl")
+    records = []
+    # Legacy per-student files may contain frames written before the log table existed.
+    try:
+        with open(path, encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                    if "kind" not in record:
+                        records.append(record)
+                except (ValueError, TypeError):
+                    continue
+    except FileNotFoundError:
+        pass
+    return records + [dict(row) for row in rows]
+
+
+def add_participant(exam_id, student_no):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO participants (exam_id, student_no) VALUES (?, ?)",
+                     (exam_id, student_no))
+
+
+def set_consent(exam_id, student_no, consent):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("""
+            INSERT INTO participants VALUES (?, ?, ?)
+            ON CONFLICT(exam_id, student_no) DO UPDATE SET consent = excluded.consent
+        """, (exam_id, student_no, consent))
+
+
+def participants(exam_id, consenting_only=False):
+    with _lock, closing(_get_conn()) as conn:
+        rows = conn.execute("""
+            SELECT student_no FROM participants
+            WHERE exam_id = ? AND (? = 0 OR consent = 1) ORDER BY student_no
+        """, (exam_id, consenting_only)).fetchall()
+    return [row["student_no"] for row in rows]
+
+
+def has_consent(exam_id, student_no):
+    with _lock, closing(_get_conn()) as conn:
+        row = conn.execute("SELECT consent FROM participants WHERE exam_id = ? AND student_no = ?",
+                           (exam_id, student_no)).fetchone()
+    return bool(row and row["consent"])
+
+
+def enqueue_grade(exam_id, student_no, work):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO grade_jobs (exam_id, student_no, work) VALUES (?, ?, ?)",
+                     (exam_id, student_no, json.dumps(work)))
+
+
+def next_grade():
+    import time
+    with _lock, closing(_get_conn()) as conn:
+        row = conn.execute("""
+            SELECT exam_id, student_no, work FROM grade_jobs
+            WHERE result IS NULL AND retry_after <= ? ORDER BY rowid LIMIT 1
+        """, (time.time(),)).fetchone()
+    if row is not None:
+        return row["exam_id"], row["student_no"], json.loads(row["work"])
+    return None
+
+
+def grade_result(exam_id, student_no):
+    with _lock, closing(_get_conn()) as conn:
+        row = conn.execute("SELECT result FROM grade_jobs WHERE exam_id = ? AND student_no = ?",
+                           (exam_id, student_no)).fetchone()
+    if row is None:
+        return None
+    return json.loads(row["result"]) if row["result"] else {}
+
+
+def finish_grade(exam_id, student_no, result):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("UPDATE grade_jobs SET result = ?, work = '{}' WHERE exam_id = ? AND student_no = ?",
+                     (json.dumps(result), exam_id, student_no))
+
+
+def delay_grade(exam_id, student_no):
+    import time
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("UPDATE grade_jobs SET retry_after = ? WHERE exam_id = ? AND student_no = ?",
+                     (time.time() + 15, exam_id, student_no))
+
+
+def results_for(exam_id):
+    with _lock, closing(_get_conn()) as conn:
+        rows = conn.execute("SELECT student_no, result FROM grade_jobs WHERE exam_id = ? ORDER BY student_no",
+                            (exam_id,)).fetchall()
+    return {row["student_no"]: json.loads(row["result"]) if row["result"] else None for row in rows}
+
+
 def load_student_codes(student_no: str) -> dict:
     """
     Bir öğrencinin tüm sorulardaki son kodlarını döner.
@@ -342,21 +515,23 @@ def clear_history():
     Yeni sınav başlatılırken eski geçmişin temizlenmesi için kullanılır.
     """
     import shutil
-    history_base = os.path.join("grader", "history")
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("DELETE FROM process_log")
+        conn.execute("DELETE FROM participants")
+    history_base = os.path.join(os.path.dirname(DB_PATH), "history")
     if os.path.exists(history_base):
         shutil.rmtree(history_base)
         os.makedirs(history_base, exist_ok=True)
 
 
-def append_history(exam_id: str, student_no: str, question_id: str, code: str):
-    import json
-    history_dir = os.path.join("grader", "history", str(exam_id))
-    os.makedirs(history_dir, exist_ok=True)
-    history_file = os.path.join(history_dir, f"{student_no}.jsonl")
-    record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "question_id": str(question_id),
-        "code": code
-    }
-    with open(history_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+def append_history(exam_id, student_no, record, code=None):
+    if not isinstance(record, dict):
+        record = {"timestamp": datetime.now(timezone.utc).isoformat(),
+                  "question_id": str(record), "code": code}
+    directory = os.path.join(os.path.dirname(DB_PATH), "history", exam_id)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, student_no + ".jsonl"), "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        logging.exception("Could not mirror snapshot to JSONL")
