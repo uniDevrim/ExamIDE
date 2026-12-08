@@ -27,6 +27,7 @@ class ExamManager:
         self.active_language = None
         self.exam_started_at = None
         self.exam_paused_at = None
+        self.exam_ended_at = None
         self.exam_total_paused_secs = 0.0
         self.stop = threading.Event()
         self.worker = None
@@ -56,8 +57,10 @@ class ExamManager:
             self.active_language = saved.get("language")
             started = saved.get("started_at")
             paused = saved.get("paused_at")
+            ended = saved.get("updated_at") if self.exam_state == "ended" else None
             self.exam_started_at = datetime.fromisoformat(started) if started else None
             self.exam_paused_at = datetime.fromisoformat(paused) if paused else None
+            self.exam_ended_at = datetime.fromisoformat(ended) if ended else None
             self.exam_total_paused_secs = saved.get("total_paused_secs", 0)
             self.students = {row["student_no"]: {
                 "no": row["student_no"], "ad": row["ad"], "soyad": row["soyad"],
@@ -110,7 +113,7 @@ class ExamManager:
             now = datetime.now(timezone.utc)
             try:
                 tm.save_exam_session(exam["exam_id"], "running", language, json.dumps(exam),
-                                     now, None, 0, new_exam=True)
+                                     now, None, 0, new_exam=True, changed_at=now)
             except sqlite3.IntegrityError as exc:
                 raise ValueError("Use a new exam ID for each sitting") from exc
             self.exam_state = "running"
@@ -118,6 +121,7 @@ class ExamManager:
             self.active_language = language
             self.exam_started_at = now
             self.exam_paused_at = None
+            self.exam_ended_at = None
             self.exam_total_paused_secs = 0
 
     def set_exam_state(self, state):
@@ -144,10 +148,22 @@ class ExamManager:
             tm.save_exam_session(
                 self.exam_id, state, self.active_language, json.dumps(self.exam_data),
                 self.exam_started_at, paused_at, total_paused, submissions=submissions,
+                changed_at=now,
             )
             self.exam_state = state
             self.exam_paused_at = paused_at
+            self.exam_ended_at = now if state == "ended" else None
             self.exam_total_paused_secs = total_paused
+
+    def elapsed_seconds(self):
+        if not self.exam_started_at:
+            return 0
+        stop_at = self.exam_ended_at or self.exam_paused_at or datetime.now(timezone.utc)
+        elapsed = (stop_at - self.exam_started_at).total_seconds() - self.exam_total_paused_secs
+        try:
+            return min(duration_seconds(self.exam_data["time"]), max(0, elapsed))
+        except (ValueError, KeyError):
+            return 0
 
     def remaining_seconds(self):
         if not self.exam_started_at:
@@ -158,9 +174,7 @@ class ExamManager:
             total = duration_seconds(self.exam_data["time"])
         except (ValueError, KeyError):
             return -1
-        now = self.exam_paused_at or datetime.now(timezone.utc)
-        elapsed = (now - self.exam_started_at).total_seconds()
-        return max(0, total - elapsed + self.exam_total_paused_secs)
+        return max(0, total - self.elapsed_seconds())
 
     def refresh_state(self):
         with self.lock:
@@ -210,7 +224,7 @@ class ExamManager:
             remaining = self.remaining_seconds()
             return {
                 "state": self.exam_state, "remaining_seconds": remaining,
-                "elapsed_seconds": duration_seconds(exam["time"]) - remaining if remaining >= 0 else 0,
+                "elapsed_seconds": self.elapsed_seconds(),
                 "started_at": self.exam_started_at.isoformat() if self.exam_started_at else None,
                 "exam": meta, "questions": questions, "question_order": order,
                 "resources": {key: item["title"] for key, item in exam.get("resources", {}).items()},

@@ -16,7 +16,7 @@
                 // Eğer bu tarayıcı sekmesinde zaten karar verildiyse overlay gösterme
                 if (sessionStorage.getItem('tm_resolved') === 'true') return;
 
-                if (data.has_session) {
+                if (data.has_session && ['running', 'paused'].includes(data.session_state)) {
                     const overlay = document.getElementById('tmStartupOverlay');
                     const infoEl  = document.getElementById('tmStartupInfo');
                     const sc      = data.student_count || 0;
@@ -134,6 +134,7 @@
                     if (data.status === 'full_reset') {
                         showToast('🗑️ TimeMachine DB ve geçmiş sıfırlandı', 'success');
                         tmRefreshStats();
+                        restoreExamState();
                     } else {
                         showToast('❌ Sıfırlama hatası: ' + (data.error||'?'), 'danger');
                     }

@@ -185,11 +185,12 @@ def student_live_code(student_no):
 @admin_bp.post("/timemachine/reset")
 @admin_bp.post("/timemachine/full_reset")
 def timemachine_reset():
+    full = request.path.endswith("/full_reset")
     with exam.lock:
         if exam.exam_state in {"running", "paused"}:
             return jsonify(error="Close the active exam before resetting"), 409
         tm.reset_db()
-        if request.path.endswith("/full_reset"):
+        if full:
             tm.clear_history()
         exam.restore()
-    return jsonify(status="reset")
+    return jsonify(status="full_reset" if full else "reset")

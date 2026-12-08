@@ -146,10 +146,9 @@
                     }
 
                     const questions = data.questions;
-                    questionCount = Object.keys(questions).length;
+                    const questionCount = Object.keys(questions).length;
 
                     loadedFile = { name: file.name, data, questions };
-                    jsonLoaded = true;
 
                     // Show file indicator
                     document.getElementById('fileLoaded').classList.add('visible');
@@ -169,19 +168,13 @@
             reader.readAsText(file);
         }
 
-        function removeFile() {
-            if (examState === 'running' || examState === 'paused') {
-                showToast('Sınav devam ederken dosya kaldırılamaz.', 'warning');
-                return;
-            }
-            jsonLoaded = false;
+        function removeFile(notify = true) {
             loadedFile = null;
-            questionCount = 0;
             document.getElementById('fileLoaded').classList.remove('visible');
             document.getElementById('jsonFileInput').value = '';
             document.getElementById('questionsInfo').style.display = 'none';
             updateButtons();
-            showToast('Dosya kaldırıldı.', 'info');
+            if (notify) showToast('Dosya kaldırıldı.', 'info');
         }
 
 

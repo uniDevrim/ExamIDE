@@ -217,6 +217,40 @@ class ExamFlow(unittest.TestCase):
         pool_manager.exam_started_at -= timedelta(hours=1)
         self.assertEqual(self.student.get("/api/client/exam/status").json["state"], "ended")
 
+    def test_elapsed_time_stays_frozen_after_pause_early_close_and_restart(self):
+        class Clock(datetime):
+            instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz) if tz else cls.instant.replace(tzinfo=None)
+
+        with patch("backend.execution_pool.datetime", Clock):
+            self.start()
+            Clock.instant += timedelta(seconds=83)
+            self.assertEqual(self.admin_post("pause_exam").status_code, 200)
+            Clock.instant += timedelta(seconds=45)
+            pool_manager.restore()
+            self.assertEqual(pool_manager.get_exam_status()["elapsed_seconds"], 83)
+            self.assertEqual(self.admin_post("end_exam").status_code, 200)
+            Clock.instant += timedelta(seconds=90)
+            pool_manager.restore()
+            status = pool_manager.get_exam_status()
+            self.assertEqual((status["elapsed_seconds"], status["remaining_seconds"]), (83, 0))
+
+    def test_second_sitting_can_start_without_full_reset(self):
+        self.start()
+        self.save({"q1": "first sitting"})
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        second = {**EXAM, "exam_id": "second"}
+        self.assertEqual(self.admin_post("start_exam", {"exam_data": second, "language": "python"}).status_code, 200)
+        self.assertEqual(self.student.get("/api/client/my_codes").json, {})
+        self.assertEqual(pool_manager.get_exam_status()["exam"]["exam_id"], "second")
+        self.assertIsNotNone(tm.grade_result(EXAM["exam_id"], "12345"))
+        self.assertEqual(self.admin_post("timemachine/full_reset").status_code, 409)
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        self.assertEqual(self.admin_post("timemachine/full_reset").json, {"status": "full_reset"})
+
     def test_delayed_preview_does_not_replace_newer_saved_code(self):
         self.start()
         self.save({"q1": "newer edit"})

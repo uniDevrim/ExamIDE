@@ -122,9 +122,10 @@ def save_exam_session(
     total_paused_secs: float,
     new_exam=False,
     submissions=(),
+    changed_at=None,
 ):
     """pool_manager'ın exam state'ini DB'ye yazar."""
-    now_str = datetime.now(timezone.utc).isoformat()
+    now_str = (changed_at or datetime.now(timezone.utc)).isoformat()
 
     def fmt(dt):
         return dt.isoformat() if dt else None
