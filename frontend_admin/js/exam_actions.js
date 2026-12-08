@@ -96,6 +96,7 @@ async function restoreExamState() {
         if (request !== examStatusRequest) return;
 
         examState = status.state;
+        examClosing = Boolean(status.pending_close);
         const examId = status.exam?.exam_id || null;
         if (globalExamId !== examId) {
             globalExamId = examId;

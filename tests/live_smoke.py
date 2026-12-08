@@ -121,7 +121,7 @@ def smoke(base, token, language, research=False):
                 assert "diagnostic" in preview["results"][0]["stdout"], preview
         receipt = check(student.post(client + "/submit", json={"exam_id": exam_id, "questions": answers},
                                      timeout=10), 202).json()
-        assert receipt == {"message": "Submitted successfully", "grading": "pending"}, receipt
+        assert receipt == {"message": "Cevaplarınız teslim edildi.", "grading": "pending"}, receipt
         check(admin.post(control + "/end_exam", timeout=10))
         for attempt in range(60):
             result = check(admin.get(f"{control}/exam/{exam_id}/results", timeout=10)).json()
@@ -133,6 +133,13 @@ def smoke(base, token, language, research=False):
             raise AssertionError(f"Grading did not complete for {language}")
         playback = check(admin.get(f"{control}/playback/{exam_id}/{student_id}", timeout=10)).json()
         assert playback["questions"]["q1"][-1]["code"] == FUNCTION[language]
+        for _ in range(65):
+            status = check(admin.get(f"{control}/exam/status", timeout=10)).json()
+            if not status["pending_close"]:
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError("Exam save grace did not finish")
         if research:
             export = check(admin.get(f"{control}/exam/{exam_id}/progsnap2", timeout=10))
             with ZipFile(io.BytesIO(export.content)) as archive:

@@ -4,6 +4,11 @@
         let allResults = [];
         let resultsRequest = 0;
 
+        document.getElementById('downloadGrades').addEventListener('click', event => {
+            event.stopPropagation();
+            if (globalExamId) window.location.assign('/api/admin/exam/' + encodeURIComponent(globalExamId) + '/grades.csv');
+        });
+
         function resultText(value) {
             return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         }

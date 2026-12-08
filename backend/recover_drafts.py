@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .routes.auth_routes import valid_student_no
+from .timemachine import _columns, migrate_exam_scope
 from .variants import valid_id
 
 
@@ -53,6 +54,7 @@ def recover(database, history, exam_id, apply=False):
     with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
         if apply:
             conn.execute("BEGIN IMMEDIATE")
+            migrate_exam_scope(conn)
         current = conn.execute("""
             SELECT state, language, exam_data_json, started_at FROM exam_session WHERE id = 1 AND exam_id = ?
         """, (exam_id,)).fetchone()
@@ -61,15 +63,18 @@ def recover(database, history, exam_id, apply=False):
         _, language, definition, started_at = current
         questions = {"q" + question for question in json.loads(definition)["questions"]}
         started = instant(started_at)
+        scoped = "exam_id" in _columns(conn, "students")
+        scope = " AND exam_id = ?" if scoped else ""
+        exam_parameter = (exam_id,) if scoped else ()
         for file in sorted(directory.glob("*.jsonl")):
             student = file.stem
             if not valid_student_no(student) or file.is_symlink():
                 ignored += 1
                 continue
-            known = conn.execute("""
-                SELECT EXISTS(SELECT 1 FROM students WHERE student_no = ?)
+            known = conn.execute(f"""
+                SELECT EXISTS(SELECT 1 FROM students WHERE student_no = ?{scope})
                     OR EXISTS(SELECT 1 FROM roster WHERE student_no = ? AND exam_id = ?)
-            """, (student, student, exam_id)).fetchone()[0]
+            """, (student, *exam_parameter, student, exam_id)).fetchone()[0]
             finalized = conn.execute("SELECT 1 FROM grade_jobs WHERE exam_id = ? AND student_no = ?",
                                      (exam_id, student)).fetchone()
             if not known or finalized:
@@ -78,19 +83,22 @@ def recover(database, history, exam_id, apply=False):
             drafts, skipped = newest_drafts(file, questions, language)
             malformed += skipped
             for question, (timestamp, code) in drafts.items():
-                existing = conn.execute("SELECT saved_at FROM code_snapshots WHERE student_no = ? AND question_id = ?",
-                                        (student, question)).fetchone()
+                existing = conn.execute(
+                    f"SELECT saved_at FROM code_snapshots WHERE student_no = ? AND question_id = ?{scope}",
+                    (student, question, *exam_parameter),
+                ).fetchone()
                 if timestamp < started or (existing and timestamp <= instant(existing[0])):
                     continue
                 restored += 1
                 if apply:
                     saved_at = timestamp.isoformat()
                     conn.execute("""
-                        INSERT INTO code_snapshots (student_no, question_id, code, lang, saved_at, trigger)
-                        VALUES (?, ?, ?, ?, ?, 'recovery')
-                        ON CONFLICT(student_no, question_id) DO UPDATE SET code = excluded.code, lang = excluded.lang,
-                            saved_at = excluded.saved_at, trigger = excluded.trigger
-                    """, (student, question, code, language, saved_at))
+                        INSERT INTO code_snapshots (exam_id, student_no, question_id, code, lang, saved_at, trigger, edited_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 'recovery', ?)
+                        ON CONFLICT(exam_id, student_no, question_id) DO UPDATE SET
+                            code = excluded.code, lang = excluded.lang, saved_at = excluded.saved_at,
+                            trigger = excluded.trigger, edited_at = excluded.edited_at
+                    """, (exam_id, student, question, code, language, saved_at, timestamp.timestamp()))
                     conn.execute("INSERT OR IGNORE INTO participants (exam_id, student_no) VALUES (?, ?)",
                                  (exam_id, student))
                     conn.execute("""

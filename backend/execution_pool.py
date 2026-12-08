@@ -9,12 +9,13 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import timemachine as tm
 from .driver_generator import generate_starter_code
 from .grader_transport import configured_sandbox
-from .variants import (InvalidQuestion, duration_seconds, questions_for, validate_exam,
+from .sandbox import DEFAULT_RUN_MEMORY
+from .variants import (InvalidQuestion, duration_seconds, public_cases, questions_for, validate_exam,
                        validate_question, validate_question_metadata)
 
 
@@ -33,8 +34,14 @@ class ExamManager:
         self.exam_paused_at = None
         self.exam_ended_at = None
         self.exam_total_paused_secs = 0.0
+        self.pending_close = False
+        self.save_grace = max(0, min(60, int(os.getenv("EXAMIDE_SAVE_GRACE_SECONDS", "15"))))
+        self.question_cache = {}
+        self.status_question_cache = {}
         self.stop = threading.Event()
-        self.worker = None
+        self.workers = []
+        self.backup_directory = os.getenv("EXAMIDE_BACKUP_DIR", "")
+        self.last_backup_at = None
 
     def initialize(self):
         with self.lock:
@@ -43,11 +50,29 @@ class ExamManager:
 
     def launch_workers(self):
         with self.lock:
-            if self.worker is None:
+            if not self.workers:
                 self.sandbox.start()
-                self.worker = threading.Thread(target=self.process_grades, daemon=True)
-                self.worker.start()
+                capacity = max(1, int(os.getenv("EXAMIDE_EXECUTION_SLOTS", "4")))
+                count = max(1, min(capacity, int(os.getenv("EXAMIDE_GRADING_WORKERS", str(capacity)))))
+                for _ in range(count):
+                    worker = threading.Thread(target=self.process_grades, daemon=True)
+                    self.workers.append(worker)
+                    worker.start()
+                if self.backup_directory:
+                    thread = threading.Thread(target=self.backup_during_exam, daemon=True)
+                    self.workers.append(thread)
+                    thread.start()
                 atexit.register(self.shutdown)
+
+    def backup_during_exam(self):
+        while not self.stop.wait(60):
+            with self.lock:
+                active = self.exam_state in {"running", "paused"} or self.pending_close
+            if active:
+                try:
+                    self.last_backup_at = tm.backup_database(self.backup_directory)
+                except (sqlite3.Error, OSError):
+                    logging.exception("Could not back up the exam database")
 
     @property
     def exam_id(self):
@@ -66,17 +91,23 @@ class ExamManager:
             self.exam_paused_at = datetime.fromisoformat(paused) if paused else None
             self.exam_ended_at = datetime.fromisoformat(ended) if ended else None
             self.exam_total_paused_secs = saved.get("total_paused_secs", 0)
+            self.pending_close = bool(saved.get("pending_close"))
+            self.question_cache.clear()
+            self.status_question_cache.clear()
             self.students = {row["student_no"]: {
                 "no": row["student_no"], "ad": row["ad"], "soyad": row["soyad"],
                 "bolum": row["bolum"], "sinif": row["sinif"], "ip": row["ip"],
                 "question": row["current_q"], "timestamp": row["last_seen"],
-            } for row in tm.load_all_students()}
+            } for row in tm.load_all_students(self.exam_id)} if saved else {}
 
     def add_student(self, student_id, data, ip=None):
         with self.lock:
-            tm.save_student(ip or "", student_id, data["ad"], data["soyad"], data["bolum"],
+            tm.save_student(self.exam_id, ip or "", student_id, data["ad"], data["soyad"], data["bolum"],
                             data["sinif"], data.get("question", 1), data["timestamp"])
             self.students[student_id] = {**data, "no": student_id, "ip": ip}
+            if self.exam_state in {"running", "paused"}:
+                tm.add_participant(self.exam_id, student_id)
+                self.students[student_id]["participant_in"] = self.exam_id
 
     def touch_student(self, student_id, ip):
         with self.lock:
@@ -88,7 +119,7 @@ class ExamManager:
             last = current.get("timestamp")
             recent = last and (now - datetime.fromisoformat(last)).total_seconds() < 10
             if not recent or current["ip"] != ip:
-                tm.update_student_last_seen(student_id, now.isoformat(), ip)
+                tm.update_student_last_seen(self.exam_id, student_id, now.isoformat(), ip)
                 current.update(timestamp=now.isoformat(), ip=ip)
             if self.exam_state in {"running", "paused"} and current.get("participant_in") != self.exam_id:
                 tm.add_participant(self.exam_id, student_id)
@@ -102,7 +133,7 @@ class ExamManager:
         with self.lock:
             data = self.students.get(student)
             if data and data["question"] != question:
-                tm.update_student_question(student, question, data["timestamp"])
+                tm.update_student_question(self.exam_id, student, question, data["timestamp"])
                 data["question"] = question
 
     def start_exam(self, exam, language):
@@ -110,6 +141,9 @@ class ExamManager:
         validate_exam(exam, language)
         exam["_variant_seed"] = secrets.token_hex(32)
         with self.lock:
+            self.refresh_state()
+            if self.pending_close:
+                raise ValueError("Önceki sınavın son kayıtları alınıyor. Birkaç saniye sonra tekrar deneyin.")
             if self.exam_state in {"running", "paused"}:
                 raise ValueError("An exam is already active")
             if self.exam_state == "ended" and self.exam_id == exam["exam_id"]:
@@ -128,37 +162,54 @@ class ExamManager:
             self.exam_ended_at = None
             self.exam_total_paused_secs = 0
             self.students.clear()
+            self.question_cache.clear()
+            self.status_question_cache.clear()
 
-    def set_exam_state(self, state):
+    def set_exam_state(self, state, *, changed_at=None):
         with self.lock:
             allowed = {"running": {"paused", "ended"}, "paused": {"running", "ended"}}
             if state not in allowed.get(self.exam_state, ()):
                 raise ValueError("Invalid exam transition")
-            now = datetime.now(timezone.utc)
+            now = changed_at or datetime.now(timezone.utc)
             paused_at = self.exam_paused_at
             total_paused = self.exam_total_paused_secs
+            pending_close = state == "ended"
             if state == "paused":
                 paused_at = now
             elif paused_at:
-                total_paused += (now - paused_at).total_seconds()
+                if pending_close:
+                    now = paused_at
+                else:
+                    total_paused += (now - paused_at).total_seconds()
                 paused_at = None
-            submissions = []
-            if state == "ended":
-                for student in tm.participants(self.exam_id):
-                    if tm.grade_result(self.exam_id, student) is None:
-                        snapshots = tm.load_student_codes(student)
-                        submissions.append((student, self.grade_work(
-                            student, {key: value["code"] for key, value in snapshots.items()}
-                        )))
             tm.save_exam_session(
                 self.exam_id, state, self.active_language, json.dumps(self.exam_data),
-                self.exam_started_at, paused_at, total_paused, submissions=submissions,
-                changed_at=now,
+                self.exam_started_at, paused_at, total_paused, changed_at=now,
+                pending_close=pending_close,
             )
             self.exam_state = state
             self.exam_paused_at = paused_at
             self.exam_ended_at = now if state == "ended" else None
             self.exam_total_paused_secs = total_paused
+            self.pending_close = pending_close
+            self.finalize_close(datetime.now(timezone.utc))
+
+    def finalize_close(self, now):
+        if not self.pending_close or now < self.exam_ended_at + timedelta(seconds=self.save_grace):
+            return
+        submissions = []
+        for student in tm.participants(self.exam_id):
+            if tm.grade_result(self.exam_id, student) is None:
+                snapshots = tm.load_student_codes(student, self.exam_id)
+                submissions.append((student, self.grade_work(
+                    student, {key: value["code"] for key, value in snapshots.items()},
+                )))
+        tm.save_exam_session(
+            self.exam_id, "ended", self.active_language, json.dumps(self.exam_data),
+            self.exam_started_at, None, self.exam_total_paused_secs, submissions=submissions,
+            changed_at=self.exam_ended_at,
+        )
+        self.pending_close = False
 
     def elapsed_seconds(self):
         if not self.exam_started_at:
@@ -181,50 +232,69 @@ class ExamManager:
             return -1
         return max(0, total - self.elapsed_seconds())
 
+    def deadline(self):
+        return self.exam_started_at + timedelta(
+            seconds=duration_seconds(self.exam_data["time"]) + self.exam_total_paused_secs,
+        )
+
     def refresh_state(self):
         with self.lock:
+            now = datetime.now(timezone.utc)
             if self.exam_state == "running" and self.remaining_seconds() == 0:
-                self.set_exam_state("ended")
+                self.set_exam_state("ended", changed_at=self.deadline())
+            self.finalize_close(now)
 
     def student_questions(self, student):
+        if student in self.question_cache:
+            return self.question_cache[student]
         seed = self.exam_data.get("_variant_seed", self.exam_id)
         try:
-            return questions_for(self.exam_data, student, seed)
+            questions = questions_for(self.exam_data, student, seed)
         except (ValueError, KeyError) as exc:
             raise InvalidQuestion("A question variant could not be resolved") from exc
+        self.question_cache[student] = questions
+        return questions
 
-    def get_exam_status(self, student=None):
+    def status_questions(self, student):
+        if student in self.status_question_cache:
+            return self.status_question_cache[student]
+        exam = self.exam_data
+        source = self.student_questions(student) if student else exam.get("questions", {})
+        order = list(source)
+        if student and exam.get("shuffle_questions"):
+            random.Random(f'{exam.get("_variant_seed", self.exam_id)}:{student}').shuffle(order)
+        questions = {}
+        fields = ("title", "description", "function_name", "parameters", "return_type", "difficulty",
+                  "run-time-limit", "points", "starter_code", "starter-code")
+        for key, question in source.items():
+            tests = question.get("test-cases", [])
+            questions[key] = {field: question[field] for field in fields if field in question}
+            questions[key].update({"test-cases": public_cases(tests), "total_tests": len(tests),
+                                   "memory-limit": question.get("memory-limit", DEFAULT_RUN_MEMORY)})
+            questions[key].setdefault("run-time-limit", 10)
+            name = question.get("function_name")
+            if student and name:
+                try:
+                    validate_question_metadata(key, question, self.active_language)
+                except InvalidQuestion:
+                    continue
+                starter = question.get("starter-code", question.get("starter_code"))
+                if isinstance(starter, dict):
+                    starter = starter.get(self.active_language)
+                if starter is None:
+                    starter = generate_starter_code(self.active_language, name,
+                                                    question.get("parameters", []),
+                                                    question.get("return_type", ""))
+                questions[key].pop("starter-code", None)
+                questions[key]["starter_code"] = starter
+        details = {"questions": questions, "question_order": order}
+        self.status_question_cache[student] = details
+        return details
+
+    def get_exam_status(self, student=None, *, details=True):
         with self.lock:
             self.refresh_state()
             exam = self.exam_data
-            source = self.student_questions(student) if student else exam.get("questions", {})
-            order = list(source)
-            if student and exam.get("shuffle_questions"):
-                random.Random(f'{exam.get("_variant_seed", self.exam_id)}:{student}').shuffle(order)
-            questions = {}
-            fields = ("title", "description", "function_name", "parameters", "return_type",
-                      "run-time-limit", "points", "starter_code", "starter-code")
-            for key, question in source.items():
-                tests = question.get("test-cases", [])
-                questions[key] = {field: question[field] for field in fields if field in question}
-                questions[key].update({"test-cases": tests[:2], "total_tests": len(tests),
-                                       "memory-limit": 128})
-                questions[key].setdefault("run-time-limit", 10)
-                name = question.get("function_name")
-                if student and name:
-                    try:
-                        validate_question_metadata(key, question, self.active_language)
-                    except InvalidQuestion:
-                        continue
-                    starter = question.get("starter-code", question.get("starter_code"))
-                    if isinstance(starter, dict):
-                        starter = starter.get(self.active_language)
-                    if starter is None:
-                        starter = generate_starter_code(self.active_language, name,
-                                                        question.get("parameters", []),
-                                                        question.get("return_type", ""))
-                    questions[key].pop("starter-code", None)
-                    questions[key]["starter_code"] = starter
             meta = {key: exam[key] for key in ("name", "description", "time") if key in exam}
             if exam:
                 meta.update(exam_id=self.exam_id, language=self.active_language)
@@ -234,9 +304,15 @@ class ExamManager:
                 "state": self.exam_state, "remaining_seconds": remaining,
                 "elapsed_seconds": self.elapsed_seconds(),
                 "started_at": self.exam_started_at.isoformat() if self.exam_started_at else None,
-                "exam": meta, "questions": questions, "question_order": order,
+                "exam": meta,
+                "server_time": datetime.now(timezone.utc).timestamp(),
+                "deadline": self.deadline().timestamp() if self.exam_state == "running" and remaining >= 0 else None,
+                "pending_close": self.pending_close,
+                **(self.status_questions(student) if details else {}),
                 "resources": {key: item["title"] for key, item in exam.get("resources", {}).items()},
                 "research_opt_in": research,
+                "integrity_disclosure": exam.get("integrity_disclosure"),
+                "research_disclosure": exam.get("research_disclosure") if research else None,
                 "research_consent": bool(research and student and tm.has_consent(self.exam_id, student)),
                 "submitted": student is not None and tm.grade_result(self.exam_id, student) is not None,
             }
@@ -257,6 +333,7 @@ class ExamManager:
 
     def grade_submission(self, student, work):
         started = time.perf_counter()
+        grading_started_at = datetime.now(timezone.utc).isoformat()
         try:
             if "configuration_error" in work:
                 raise InvalidQuestion(work["configuration_error"])
@@ -265,6 +342,8 @@ class ExamManager:
         except InvalidQuestion as error:
             return {
                 "student_id": student, "submitted_at": work["submitted_at"], "grading": "needs_review",
+                "grading_started_at": grading_started_at, "graded_at": datetime.now(timezone.utc).isoformat(),
+                "grading_seconds": round(time.perf_counter() - started, 3),
                 "grading_error": str(error),
                 "questions": [{"question_id": key, "code": code} for key, code in work["answers"].items()],
             }
@@ -285,6 +364,7 @@ class ExamManager:
             })
         return {
             "student_id": student, "submitted_at": work["submitted_at"], "questions": questions,
+            "grading_started_at": grading_started_at,
             "graded_at": datetime.now(timezone.utc).isoformat(),
             "grading_seconds": round(time.perf_counter() - started, 3),
             "total_tests": sum(len(q["tests"]) for q in questions),
@@ -301,13 +381,28 @@ class ExamManager:
                 if job is None:
                     self.stop.wait(0.5)
                     continue
-                exam, student, work = job
+                exam, student, work, token = job
+                completed = threading.Event()
+
+                def renew_claim():
+                    while not completed.wait(tm.GRADE_CLAIM_SECONDS / 4):
+                        try:
+                            if not tm.renew_grade_claim(exam, student, token):
+                                break
+                        except sqlite3.Error:
+                            logging.exception("Could not renew a grading lease")
+
+                renewal = threading.Thread(target=renew_claim, daemon=True)
+                renewal.start()
                 try:
                     result = self.grade_submission(student, work)
-                    tm.finish_grade(exam, student, result)
+                    tm.finish_grade(exam, student, result, token)
                 except Exception:
                     logging.exception("Grading failed for a queued submission")
-                    tm.delay_grade(exam, student)
+                    tm.delay_grade(exam, student, token)
+                finally:
+                    completed.set()
+                    renewal.join()
             except Exception:
                 logging.exception("Exam background worker failed")
                 self.stop.wait(2)

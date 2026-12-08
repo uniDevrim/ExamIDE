@@ -14,7 +14,6 @@
     <!-- Custom CSS -->
     <link href="style.css" rel="stylesheet">
     
-    <script src="config.js"></script>
 
     <style>
         /* ── Exam Status Overlays ── */
@@ -95,7 +94,7 @@
     </style>
 </head>
 
-<body>
+<body data-student-no="{{ user.no if user else '' }}">
 
     <!-- ========================================
          Navbar
@@ -117,14 +116,14 @@
 
             <!-- Right: Theme Toggle + Timer + Finish -->
             <div class="navbar-right">
-                <button class="btn-theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Tema Değiştir">
+                <button class="btn-theme-toggle" id="themeToggle" title="Tema Değiştir">
                     <i class="bi bi-moon-fill" id="themeIcon"></i>
                 </button>
                 <div class="exam-timer" id="examTimer">
                     <i class="bi bi-clock"></i>
                     <span id="timerDisplay">01:30:00</span>
                 </div>
-                <button class="btn-finish-exam" onclick="showFinishModal()">
+                <button class="btn-finish-exam">
                     <i class="bi bi-box-arrow-right"></i>
                     <span class="d-none d-sm-inline">Sınavı Bitir</span>
                 </button>
@@ -136,13 +135,7 @@
                     </button>
 
                     <ul class="dropdown-menu dropdown-menu-end user-dropdown-menu">
-                        <li id="researchConsentRow" hidden>
-                            <label class="dropdown-item-text">
-                                <input type="checkbox" id="researchConsent">
-                                Kod geçmişimin ve sınav olaylarımın araştırmada kullanılmasına izin veriyorum.
-                                Tercihim notumu etkilemez.
-                            </label>
-                        </li>
+                        <li><button class="dropdown-item" type="button" id="openExamRules">Sınav kuralları</button></li>
                         <li id="examResources" hidden></li>
                         <li>
                             <div class="user-dropdown-header">
@@ -198,10 +191,10 @@
                     <span id="progressText">0/5 çözüldü</span>
                 </div>
                 <div class="question-nav-btns">
-                    <button class="btn-qnav" id="btnPrev" onclick="prevQuestion()">
+                    <button class="btn-qnav" id="btnPrev">
                         <i class="bi bi-chevron-left"></i> Önceki
                     </button>
-                    <button class="btn-qnav" id="btnNext" onclick="nextQuestion()">
+                    <button class="btn-qnav" id="btnNext">
                         Sonraki <i class="bi bi-chevron-right"></i>
                     </button>
                 </div>
@@ -232,12 +225,18 @@
             <!-- Bottom Action Bar -->
             <div class="editor-bottom-bar">
                 <div class="bottom-left">
+                    <span id="reconnectBanner" role="status" class="text-warning small" hidden>
+                        Sunucuya yeniden bağlanılıyor…
+                    </span>
                     <span id="draftSaveError" role="status" class="text-danger small" hidden>
                         Son değişiklikler kaydedilemedi. Yeniden denenecek.
                     </span>
                 </div>
                 <div class="bottom-right">
-                    <button class="btn-run" id="btnRunCode" onclick="runCode()">
+                    <button class="btn btn-outline-secondary btn-sm" type="button" id="btnCustomInput">
+                        Kendi girdimle çalıştır
+                    </button>
+                    <button class="btn-run" id="btnRunCode">
                         <i class="bi bi-play-fill"></i> Çalıştır
                     </button>
                 </div>
@@ -288,7 +287,7 @@
                     <button type="button" class="btn-cancel-modal" data-bs-dismiss="modal">
                         İptal
                     </button>
-                    <button type="button" class="btn-confirm-finish" onclick="confirmFinishExam()">
+                    <button type="button" class="btn-confirm-finish">
                         <i class="bi bi-check-lg"></i> Sınavı Bitir
                     </button>
                 </div>
@@ -304,6 +303,30 @@
         <h2 class="h5" id="examResourceTitle"></h2>
         <pre id="examResourceText" class="text-wrap"></pre>
         <form method="dialog"><button class="btn btn-secondary">Kapat</button></form>
+    </dialog>
+
+    <dialog id="customInputDialog" class="rounded border p-3">
+        <form method="dialog">
+            <label for="customStdin" class="form-label">Standart girdi</label>
+            <textarea id="customStdin" class="form-control font-monospace mb-3" rows="6"></textarea>
+            <button class="btn btn-secondary" value="cancel">Vazgeç</button>
+            <button class="btn btn-primary" value="run">Çalıştır</button>
+        </form>
+    </dialog>
+
+    <dialog id="examRulesDialog" class="rounded border p-3" aria-labelledby="examRulesTitle">
+        <form method="dialog">
+            <h2 class="h5" id="examRulesTitle">Sınav kuralları ve veri işleme</h2>
+            <p id="integrityDisclosure" class="text-break" style="white-space: pre-wrap"></p>
+            <div id="researchConsentRow" class="mb-3" hidden>
+                <p id="researchDisclosure" class="text-break" style="white-space: pre-wrap"></p>
+                <label class="form-check-label">
+                    <input type="checkbox" id="researchConsent" class="form-check-input">
+                    Kod geçmişimin ve sınav olaylarımın araştırmada kullanılmasına izin veriyorum.
+                </label>
+            </div>
+            <button class="btn btn-primary" id="acknowledgeExamRules" value="read">Okudum</button>
+        </form>
     </dialog>
 
     <!-- WAITING: Sınav Henüz Başlamadı -->
@@ -344,11 +367,6 @@
 
     <!-- Monaco Editor Loader -->
     <script src="/vendor/monaco/vs/loader.js"></script>
-
-    <script>
-    const STUDENT_ID = "{{ user.no if user else '' }}";
-    const EXAM_ID = "exam_001";
-</script>
 
     <!-- Custom JS -->
     <script src="app.js"></script>

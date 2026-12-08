@@ -5,7 +5,7 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 ## 1. Isolated execution and grading
 
 - Give every run a single-use container. Keep a bounded warm pool and expose a cold-start mode for comparison. Bound execution concurrency, queue wait, wall time and combined output.
-- Use network-disabled, non-root containers with no Linux capabilities, no new privileges, a read-only root, bounded scratch space, PID and CPU limits, and 128 MiB runtime and 512 MiB compiler profiles. Keep the Docker socket on a separate network and remove privileged mode from its proxy.
+- Use network-disabled, non-root containers with no Linux capabilities, no new privileges, a read-only root, bounded scratch space, PID and CPU limits, a configurable 64–512 MiB runtime profile and a 512 MiB compiler profile. Keep the Docker socket on a separate network and remove privileged mode from its proxy.
 - Preserve Python, C++ and C# and exercise both function and standard-input questions. Compile separately from execution, and transfer only the build artifacts. Feed cases as input while retaining expected values on the Flask side. Distinguish infrastructure failures from student results and compare structured outputs recursively with the proposal's numeric tolerance.
 - Validate the result format and separate it from diagnostic output. The generated function wrapper shares a process with student code, so a descriptor or nonce available inside that process cannot authenticate its behavior. The host must own verdicts, scoring and hidden test expectations. Do not put hidden test results in student responses.
 - Verify container configuration, cleanup, repeated runs, timeouts and mixed public/hidden test grading. Record any Linux-only verification that still needs to run.
@@ -13,7 +13,7 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 ## 2. Recovery and offline use
 
 - Restore saved exam state and timing on startup. Persist state transitions before acknowledging them, keep SQLite WAL, and allow NORMAL and FULL synchronous modes with a 30-second busy timeout.
-- Save all changed answers in one request every 10 seconds, including intentional deletions. Preview and playback should continue to work after restart. Keep the current JSONL history usable.
+- Save changed answers every 10 seconds, including intentional deletions. Flush at the deadline, on pause, on question switches and when the page is hidden. Keep the current JSONL history usable. An optional verified SQLite backup runs every 60 seconds during an active exam.
 - Build local assets with locked versions of Monaco, Bootstrap and Bootstrap Icons. Keep runtime browser requests same-origin and use system font fallbacks. Document prebuilding images before disconnecting the lab from the internet.
 - Export approved, consenting participants' snapshots as ProgSnap2 archives with keyed pseudonyms and no direct identity or IP fields. Keep research enablement separate from grading. Run format and synthetic-data checks.
 
@@ -34,9 +34,16 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 
 - Run automated backend checks, JavaScript syntax checks and a Docker-based smoke test when an engine is available.
 - Exercise login, start/pause/resume, public preview, save/restore, submission, instructor playback and research export with synthetic identities.
-- Preserve local work outside this implementation. Commit the plan first and implementation changes to the proposal branch. Record which checks ran and which require the Linux lab.
+- Record which checks ran and which require the Linux lab.
 
-## Verification on this branch
+## Verification
+
+- This implementation passed 37 backend tests, JavaScript syntax checks, and Compose configuration validation. The new tests cover a final draft arriving during the save grace period after restart, stale-save ordering, migration of exam-scoped drafts, atomic grading claims, batch fallback, Python driver error isolation, verified backup rotation, public-test selection, and grade CSV access.
+- Headless Chromium passed the browser smoke test against Flask with a stub grader and external browser requests blocked. It verified deadline flush through the recorded result, reconnect messaging, custom input, rules and consent, retry, reload, submission and playback.
+- Pending lab runs include live Docker verification of the updated runner, gVisor, 90-student final grading, 60–90-client throughput, C# compilation timings, automated kill/restart and VM power-cut experiments. The Docker Desktop Linux engine was unavailable for this implementation run.
+- The policy proxy and adversarial sandbox suite, session hardening, pool metrics, reference solutions and question pools, edit-level review and similarity, instructor regrade and time controls, retention tooling and the full lab deployment guide remain open. The source `report.md` was absent from this checkout.
+
+### Earlier verification
 
 - Twenty-seven backend tests cover authorization, roster-based reconnect, exam transitions, draft ordering and recovery, grading boundaries, review signals, and the consent-scoped ProgSnap2 v8 archive.
 - Docker Desktop integration tests completed Python, C++ and C# exams through Nginx and the separate grader. They covered function and standard-input questions, public previews, private grading, pause/resume, history, local assets and research export. The Python test also exercised the 1 MiB output limit.

@@ -91,8 +91,11 @@ def parse_results(payload, nonce, count):
     return rows
 
 
-def container_config(phase):
-    memory = "512m" if phase == "compile" else "128m"
+DEFAULT_RUN_MEMORY = 128
+
+
+def container_config(phase, memory_mib=DEFAULT_RUN_MEMORY):
+    memory = f"{512 if phase == 'compile' else memory_mib}m"
     return {
         "command": ["sleep", str(IDLE_LIFETIME)],
         "detach": True,
@@ -105,7 +108,7 @@ def container_config(phase):
         "read_only": True,
         "tmpfs": {
             "/tmp": "rw,nosuid,nodev,noexec,size=32m,mode=1777",
-            "/work": "rw,nosuid,nodev,exec,size=96m,mode=0700,uid=10001,gid=10001",
+            "/work": f"rw,nosuid,nodev,exec,size={96 if phase == 'compile' else min(96, memory_mib // 2)}m,mode=0700,uid=10001,gid=10001",
         },
         "working_dir": "/work",
         "mem_limit": memory,
@@ -174,9 +177,9 @@ class Sandbox:
                         break
             self.stop.wait(0.25)
 
-    def create_container(self, phase):
+    def create_container(self, phase, memory_mib=DEFAULT_RUN_MEMORY):
         image = os.getenv("EXAMIDE_GRADER_IMAGE", IMAGE)
-        config = container_config(phase)
+        config = container_config(phase, memory_mib)
         del config["detach"]
         container = self.connect().containers.create(image, **config)
         try:
@@ -218,15 +221,15 @@ class Sandbox:
             pass
 
     @contextmanager
-    def container(self, phase):
+    def container(self, phase, memory_mib=DEFAULT_RUN_MEMORY):
         from docker.errors import NotFound
 
         while True:
             with self.pool_lock:
                 ready = self.pools[phase]
-                container = ready.popleft()[0] if ready else None
+                container = ready.popleft()[0] if ready and memory_mib == DEFAULT_RUN_MEMORY else None
             if container is None:
-                container = self.create_container(phase)
+                container = self.create_container(phase, memory_mib)
                 break
             try:
                 container.reload()
@@ -332,7 +335,8 @@ class Sandbox:
                 files[name.rsplit("/", 1)[-1]] = contents
             return files, 0, b"", b""
 
-    def execute(self, language, source, inputs, *, function=False, timeout=10):
+    def execute(self, language, source, inputs, *, function=False, timeout=10,
+                memory_mib=DEFAULT_RUN_MEMORY, isolate_on_crash=False):
         """Compile once, then consume one runtime container per batch or case."""
         timeout = min(10, max(1, int(timeout)))
         with self.slot():
@@ -344,9 +348,8 @@ class Sandbox:
                     return [(status, stdout, stderr, "compile")] * len(inputs)
                 command = ["./app"] if language == "cpp" else ["dotnet", "Submission.dll"]
 
-            results = []
-            for stdin, nonce in inputs:
-                with self.container("run") as container:
+            def run(stdin, nonce):
+                with self.container("run", memory_mib) as container:
                     for name, contents in files.items():
                         self.write_file(container, name, contents)
                     if language == "cpp" and self.exec(container, ["chmod", "700", "app"])[0]:
@@ -359,17 +362,59 @@ class Sandbox:
                             container, run_command, stdin, timeout,
                             env={"EXAMIDE_NONCE": nonce} if nonce else None,
                         )
-                        results.append((*result, "run"))
+                        return (*result, "run")
                     except OutputLimitExceeded:
-                        results.append((125, b"", b"Output exceeded 1 MiB", "output_limit"))
+                        return 125, b"", b"Output exceeded 1 MiB", "output_limit"
                     except TimeoutError:
-                        results.append((124, b"", b"Execution timed out", "run"))
+                        return 124, b"", b"Execution timed out", "run"
+
+            results = []
+            for stdin, nonce in inputs:
+                result = run(stdin, nonce)
+                if isolate_on_crash and nonce:
+                    result = self.recover_batch(run, stdin, nonce, result)
+                results.append(result)
             return results
 
-    def run_code(self, code, language, stdin="", timeout=10):
+    @staticmethod
+    def recover_batch(run, stdin, nonce, result):
+        cases = json.loads(stdin)
+        if len(cases) <= 1:
+            return result
+        if result[0] == 0:
+            try:
+                parse_results(result[1], nonce, len(cases))
+                return result
+            except (ValueError, RecursionError):
+                pass
+        rows = []
+        for index, case in enumerate(cases):
+            isolated_nonce = secrets.token_hex(16)
+            status, stdout, stderr, phase = run(json.dumps([case]).encode(), isolated_nonce)
+            row = _run_error(status, stdout, stderr, phase)
+            if status == 0:
+                try:
+                    row = parse_results(stdout, isolated_nonce, 1)[0]
+                except (ValueError, RecursionError):
+                    row = {"status": "error", "error_type": "output_parse",
+                           "message": "Fonksiyon sonucu okunamadı."}
+            rows.append(dict(row, index=index))
+        frame = (nonce + "\n" + json.dumps(rows, ensure_ascii=True) + "\n").encode()
+        if len(frame) > OUTPUT_LIMIT:
+            for row in rows:
+                row.pop("stdout", None)
+                row.pop("message", None)
+            frame = (nonce + "\n" + json.dumps(rows, ensure_ascii=True) + "\n").encode()
+        if len(frame) > OUTPUT_LIMIT:
+            return 125, b"", b"Output exceeded 1 MiB", "output_limit"
+        return 0, frame, b"", "run"
+
+    def run_code(self, code, language, stdin="", timeout=10, memory_mib=DEFAULT_RUN_MEMORY):
         started = time.monotonic()
         try:
-            status, stdout, stderr, _ = self.execute(language, code, [(stdin.encode(), None)], timeout=timeout)[0]
+            status, stdout, stderr, _ = self.execute(
+                language, code, [(stdin.encode(), None)], timeout=timeout, memory_mib=memory_mib,
+            )[0]
         except OutputLimitExceeded:
             status, stdout, stderr = 125, b"", b"Output exceeded 1 MiB"
         if status in (124, 137) and not stderr:
@@ -384,7 +429,7 @@ class Sandbox:
         name = question.get("function_name")
         groups = [[case] for case in cases]
         if name and self.strategy == "warm-batch":
-            groups = [cases[:2], *groups[2:]] if final else [cases]
+            groups = [cases]
         inputs = []
         for group in groups:
             if name:
@@ -403,7 +448,9 @@ class Sandbox:
 
         try:
             runs = self.execute(language, code, inputs, function=bool(name),
-                                timeout=question.get("run-time-limit", 10))
+                                timeout=question.get("run-time-limit", 10),
+                                memory_mib=question.get("memory-limit", DEFAULT_RUN_MEMORY),
+                                isolate_on_crash=bool(final and name and len(groups) == 1 and len(cases) > 1))
         except OutputLimitExceeded:
             runs = [(125, b"", b"Compiler output exceeded its limit", "output_limit")] * len(groups)
         except Exception as exc:
@@ -412,19 +459,13 @@ class Sandbox:
         results = []
         for group, (_, nonce), (status, stdout, stderr, phase) in zip(groups, inputs, runs):
             if status:
-                error_type = {"compile": "compilation", "run": "runtime"}.get(phase, phase)
-                if phase == "run" and status in (124, 137):
-                    error_type = "timeout" if status == 124 else "resource_limit"
-                    if not stderr:
-                        stderr = b"Execution exceeded a time or memory limit"
-                rows = [{"status": "error", "error_type": error_type,
-                         "message": (stderr or stdout).decode("utf-8", "replace")} for _ in group]
+                rows = [_run_error(status, stdout, stderr, phase)] * len(group)
             elif nonce:
                 try:
                     rows = parse_results(stdout, nonce, len(group))
                 except (ValueError, RecursionError):
                     rows = [{"status": "error", "error_type": "output_parse",
-                             "message": "Invalid function output"} for _ in group]
+                             "message": "Fonksiyon sonucu okunamadı."} for _ in group]
             else:
                 rows = [{"status": "success", "output": stdout.decode("utf-8", "replace")}]
             for row in rows:
@@ -439,3 +480,13 @@ class Sandbox:
                     "error_type": row.get("error_type", "runtime") if error else (None if passed else "wrong_answer"),
                 })
         return results
+
+
+def _run_error(status, stdout, stderr, phase):
+    error_type = {"compile": "compilation", "run": "runtime"}.get(phase, phase)
+    if phase == "run" and status in (124, 137):
+        error_type = "timeout" if status == 124 else "resource_limit"
+        if not stderr:
+            stderr = "Çalışma süresi veya bellek sınırı aşıldı.".encode()
+    return {"status": "error", "error_type": error_type,
+            "message": (stderr or stdout).decode("utf-8", "replace")}

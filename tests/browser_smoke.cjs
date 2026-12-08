@@ -12,7 +12,7 @@ const firstCode = 'print(input())';
 const secondCode = 'print(input())  # second student';
 const exam = {
     exam_id: examId, time: 15, language: 'python', name: 'Synthetic browser regression',
-    description: 'Browser smoke fixture', questions: {
+    description: 'Browser smoke fixture', research_opt_in: true, questions: {
         '1': { title: 'Array <values>', description, points: 50, 'run-time-limit': 5, 'memory-limit': 128,
             'test-cases': [{ input: 'hello\n', expected: 'hello' }] },
         '2': { title: 'Second question', description: 'Echo again.', points: 50,
@@ -92,7 +92,11 @@ async function main() {
                 name: 'synthetic.json', mimeType: 'application/json',
                 buffer: Buffer.from(JSON.stringify(definition)),
             });
-            await operator.locator('#btnStart').click();
+            const [started] = await Promise.all([
+                operator.waitForResponse(response => response.url().endsWith('/api/admin/start_exam')),
+                operator.locator('#btnStart').click(),
+            ]);
+            assert.equal(started.status(), 200, await started.text());
             await operator.waitForFunction(id => globalExamId === id && examState === 'running', definition.exam_id);
             return codes;
         };
@@ -102,7 +106,17 @@ async function main() {
             await student.locator('[name="' + name + '"]').fill(value);
         }
         await student.locator('form').evaluate(form => form.submit());
+        await student.locator('#examRulesDialog').waitFor({ state: 'visible' });
+        assert((await student.locator('#integrityDisclosure').textContent()).includes('IP'));
+        if (process.env.EXAMIDE_RESEARCH_KEY) {
+            assert(await student.locator('#researchConsent').isVisible());
+            assert.equal(await student.locator('#researchConsent').isChecked(), false);
+        }
+        await student.locator('#acknowledgeExamRules').click();
         await student.waitForFunction(() => window.monaco && canEdit() && monacoEditor);
+        const edit = (page, code) => page.evaluate(value => {
+            monacoEditor.executeEdits('smoke', [{ range: monacoEditor.getModel().getFullModelRange(), text: value }]);
+        }, code);
         const prompt = student.locator('.question-description');
         assert.equal(await prompt.textContent(), description);
         assert.equal(await prompt.locator('values').count(), 0);
@@ -114,7 +128,7 @@ async function main() {
             if (saveAttempts === 1) return route.fulfill({ status: 503, json: { error: 'Synthetic save failure' } });
             return route.continue();
         });
-        await student.evaluate(code => monacoEditor.setValue(code), firstCode);
+        await edit(student, firstCode);
         await student.locator('#draftSaveError').waitFor({ state: 'visible', timeout: 15000 });
         await student.locator('#draftSaveError').waitFor({ state: 'hidden', timeout: 15000 });
         assert(saveAttempts >= 2);
@@ -157,6 +171,19 @@ async function main() {
         await student.locator('#tab-0').click();
         await student.locator('#btnRunCode').click();
         await student.waitForFunction(() => document.getElementById('outputBody').innerText.includes('hello'));
+
+        await student.locator('#btnCustomInput').click();
+        await student.locator('#customStdin').fill('custom input\n');
+        await student.locator('#customInputDialog button[value=run]').click();
+        await student.waitForFunction(() => document.getElementById('outputBody').innerText.includes('custom input'));
+        const heartbeat = '**/api/client/exam/heartbeat?*';
+        await student.route(heartbeat, route => route.abort());
+        await student.evaluate(() => doPoll());
+        await student.locator('#reconnectBanner').waitFor({ state: 'visible' });
+        assert(await student.evaluate(() => canEdit()));
+        await student.unroute(heartbeat);
+        await student.evaluate(() => doPoll());
+        await student.locator('#reconnectBanner').waitFor({ state: 'hidden' });
 
         const submitStarted = Promise.withResolvers();
         const releaseSubmit = Promise.withResolvers();
@@ -217,11 +244,39 @@ async function main() {
 
         await operator.evaluate(() => endExam());
         await operator.waitForFunction(() => examState === 'ended');
-        await start({ ...exam, exam_id: examId + '_next', name: 'Second sitting' });
+        await operator.waitForFunction(() => !examClosing);
+        const nextId = examId + '_next';
+        const nextCodes = await start({ ...exam, exam_id: nextId, name: 'Second sitting', time: '0:24' });
         assert(await operator.locator('#playbackAccordion').isHidden());
+        await student.goto(base + '/login');
+        await student.locator('[name="ogrenci_no"]').fill(firstId);
+        await student.locator('[name="access_code"]').fill(nextCodes[firstId]);
+        await student.locator('form').evaluate(form => form.submit());
+        await student.locator('#acknowledgeExamRules').click();
+        await student.waitForFunction(() => window.monaco && canEdit() && monacoEditor);
+        await student.evaluate(() => clearInterval(_autosaveInterval));
+        await student.waitForFunction(() => examTimeSeconds <= 4);
+        const finalCode = 'print(input())  # final unflushed edit';
+        const finalSave = student.waitForResponse(response =>
+            response.url().endsWith('/api/client/save_code') && response.ok());
+        await edit(student, finalCode);
+        await student.locator('#overlayEnded').waitFor({ state: 'visible' });
+        await finalSave;
+        const finalDraft = await student.request.get(base + '/api/client/my_codes?exam_id=' + nextId);
+        assert.equal((await finalDraft.json()).q1.code, finalCode);
+        await operator.waitForFunction(() => !examClosing && examState === 'ended');
+        const gradingDeadline = Date.now() + 15000;
+        let finalResult;
+        while (!finalResult && Date.now() < gradingDeadline) {
+            const response = await operator.request.get(base + '/api/admin/exam/' + nextId + '/results');
+            assert(response.ok());
+            finalResult = (await response.json()).find(result => result.student_id === firstId && result.graded_at);
+            if (!finalResult) await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        assert.equal(finalResult?.questions.find(question => question.question_id === 'q1').code, finalCode);
         assert.deepEqual(external, []);
         assert.deepEqual(errors, []);
-        console.log('Browser regressions passed: autosave retry, recovery, stale preview, submission lock, safe text, playback and consecutive sittings.');
+        console.log('Browser regressions passed: rules and consent, custom input, reconnect, autosave retry, deadline flush, stale preview, submission lock and playback.');
     } finally {
         await operator.evaluate(() => fetch('/api/admin/end_exam', { method: 'POST' })).catch(() => {});
         await browser.close();

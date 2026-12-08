@@ -10,13 +10,18 @@ let questionView = 0;
 let hydrated = false;
 let restoring = false;
 let writes = Promise.resolve();
-const savedAnswers = new Map();
+const pendingDrafts = new Map();
+const warnedMinutes = new Set();
+let serverClockOffset = 0;
+let activeDeadline = null;
+let rulesRead = false;
 
-function postJson(path, payload) {
+function postJson(path, payload, keepalive = false) {
     return fetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        keepalive,
     });
 }
 
@@ -49,6 +54,37 @@ document.addEventListener('DOMContentLoaded', () => {
     setupResizer();
     setupOutputPanel();
     initMonacoEditor();
+    document.getElementById('themeToggle').addEventListener('click', toggleTheme);
+    document.querySelector('.btn-finish-exam').addEventListener('click', showFinishModal);
+    document.getElementById('btnPrev').addEventListener('click', prevQuestion);
+    document.getElementById('btnNext').addEventListener('click', nextQuestion);
+    document.getElementById('btnRunCode').addEventListener('click', testCode);
+    document.querySelector('.btn-confirm-finish').addEventListener('click', confirmFinishExam);
+    const customInput = document.getElementById('customInputDialog');
+    document.getElementById('btnCustomInput').addEventListener('click', () => {
+        customInput.returnValue = '';
+        customInput.showModal();
+    });
+    customInput.addEventListener('close', () => {
+        if (customInput.returnValue === 'run') {
+            testCode(null, document.getElementById('customStdin').value);
+        }
+    });
+    const rules = document.getElementById('examRulesDialog');
+    document.getElementById('openExamRules').addEventListener('click', () => rules.showModal());
+    rules.addEventListener('cancel', event => {
+        if (!rulesRead) event.preventDefault();
+    });
+    rules.addEventListener('close', () => {
+        if (rules.returnValue !== 'read') return;
+        rulesRead = true;
+        try {
+            sessionStorage.setItem(draftStorageKey() + '.rules', 'read');
+        } catch {
+            // The acknowledgement is still valid for this page.
+        }
+        updateExamControls();
+    });
 
     // Sistem tema değişikliğini dinle (kullanıcı OS'tan geçiş yaparsa)
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
@@ -75,6 +111,10 @@ document.addEventListener('DOMContentLoaded', () => {
         reportProcessEvent(away ? 'focus_lost' : 'focus_returned');
     };
     document.addEventListener('visibilitychange', trackFocus);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) flushDrafts(true);
+    });
+    window.addEventListener('pagehide', () => flushDrafts(true));
     window.addEventListener('blur', trackFocus);
     window.addEventListener('focus', trackFocus);
     const editor = document.getElementById('monacoEditorContainer');
@@ -146,6 +186,16 @@ function initMonacoEditor() {
             }
         });
 
+        monacoEditor.onDidChangeModelContent(event => {
+            if (event.isFlush || !canEdit()) return;
+            const id = questions[currentQuestion].id;
+            const lastEdit = pendingDrafts.get(id)?.edited_at || 0;
+            const editedAt = Math.max(lastEdit + 0.00001, Date.now() / 1000 + serverClockOffset);
+            const code = monacoEditor.getValue();
+            userCode[id + '_' + currentLanguage] = code;
+            pendingDrafts.set(id, { question_id: 'q' + id, code, edited_at: editedAt });
+            persistDrafts();
+        });
         // Sadece sorular yüklüyse ilk soruyu göster (aksi halde _loadQuestionsFromApi halledecek)
         if (q) {
             loadQuestion(currentQuestion);
@@ -205,6 +255,7 @@ function switchToQuestion(index) {
     if (index === currentQuestion) return;
 
     saveCurrentCode();
+    if (canEdit()) flushDrafts();
 
     // Update tabs
     document.querySelectorAll('.question-tab').forEach(t => t.classList.remove('active'));
@@ -228,9 +279,9 @@ function loadQuestion(index) {
     document.getElementById('questionTitle').innerHTML = `
         <span class="question-number">Soru ${index + 1}</span>
         ${escapeHtml(q.title)}
-        <span class="difficulty-badge difficulty-${q.difficulty}">
+        ${q.difficulty ? `<span class="difficulty-badge difficulty-${q.difficulty}">
             ${q.difficulty === 'easy' ? 'Kolay' : q.difficulty === 'medium' ? 'Orta' : 'Zor'}
-        </span>
+        </span>` : ''}
     `;
 
     document.getElementById('questionMeta').innerHTML = `
@@ -384,16 +435,30 @@ function startTimer() {
     if (timerInterval) clearInterval(timerInterval); // öncekini temizle
     updateTimerDisplay();
     timerInterval = setInterval(() => {
-        examTimeSeconds = Math.max(0, examTimeSeconds - 1);
+        const previous = examTimeSeconds;
+        examTimeSeconds = Math.max(0, Math.ceil(activeDeadline - Date.now() / 1000 - serverClockOffset));
+        warnRemaining(previous);
         updateTimerDisplay();
 
         if (examTimeSeconds <= 0) {
+            flushDrafts(true);
             clearInterval(timerInterval);
             timerInterval = null;
             updateExamControls();
             doPoll();
         }
-    }, 1000);
+    }, 250);
+}
+
+function warnRemaining(previous) {
+    if (submitted || _lastExamState !== 'running' || examTimeSeconds <= 0) return;
+    for (const minutes of [1, 5, 10]) {
+        if (previous > minutes * 60 && examTimeSeconds <= minutes * 60 && !warnedMinutes.has(minutes)) {
+            warnedMinutes.add(minutes);
+            showToast(`Sınavın bitmesine ${minutes} dakika kaldı.`);
+            break;
+        }
+    }
 }
 
 function updateTimerDisplay() {
@@ -429,7 +494,7 @@ function setupOutputPanel() {
 // ========================================
 // Run & Submit
 // ========================================
-async function testCode(event) {
+async function testCode(event, stdin = null) {
     if (event) event.preventDefault();
 
     const q = questions[currentQuestion];
@@ -448,18 +513,19 @@ async function testCode(event) {
     outputElement.innerHTML = `
         <div style="display:flex; align-items:center; gap:8px; color:var(--text-muted); padding: 8px;">
             <div class="spinner-border spinner-border-sm" role="status"></div>
-            <span>Kod derleniyor ve test senaryoları çalıştırılıyor...</span>
+            <span>Kod çalıştırılıyor...</span>
         </div>
     `;
 
     // Açık olan test senaryolarını backend /api/client/test endpoint'inde çalıştır
     const examId = preview.examId;
-    const snapshot = { exam_id: examId, code, question_id: 'q' + q.id };
+    const draft = pendingDrafts.get(q.id);
+    const snapshot = { exam_id: examId, code, question_id: 'q' + q.id, edited_at: draft?.edited_at };
     const save = writes.then(async () => {
         if (examId !== currentExamId || !canEdit()) return false;
         const response = await postJson('/api/client/save_code', snapshot);
         if (!response.ok) throw new Error('Kod kaydedilemedi.');
-        if (examId === currentExamId) savedAnswers.set(q.id, code);
+        if (examId === currentExamId) acknowledgeDrafts([snapshot]);
         return true;
     });
     writes = save.catch(() => {});
@@ -467,12 +533,23 @@ async function testCode(event) {
         && currentExamId === examId && questionView === preview.view;
     try {
         if (!await save || !stillViewing() || !canEdit()) return;
-        const res = await postJson('/api/client/test', {...snapshot, language, already_saved: true});
+        const custom = stdin !== null;
+        const res = await postJson(custom ? '/api/client/run' : '/api/client/test', {
+            ...snapshot, language, already_saved: true, ...(custom ? { stdin_input: stdin } : {}),
+        });
         const data = await res.json();
         if (!res.ok) {
             throw new Error(data.error || 'Sunucu hatası');
         }
-        if (stillViewing() && canEdit()) renderTestResults(data);
+        if (stillViewing() && canEdit()) {
+            if (custom) {
+                const output = document.createElement('pre');
+                output.textContent = [data.stdout, data.stderr].filter(Boolean).join('\n') || 'Çıktı yok.';
+                outputElement.replaceChildren(output);
+            } else {
+                renderTestResults(data);
+            }
+        }
     } catch (err) {
         if (stillViewing() && canEdit()) outputElement.innerHTML = `
             <div style="color:var(--accent-danger, #ef4444); padding: 8px;">
@@ -485,11 +562,6 @@ async function testCode(event) {
             updateExamControls();
         }
     }
-}
-
-// "Çalıştır" butonu test senaryolarını koşturan testCode fonksiyonunu tetikler
-function runCode(event) {
-    testCode(event);
 }
 
 function escapeHtml(str) {
@@ -668,6 +740,8 @@ async function confirmFinishExam() {
         if (!response.ok) throw new Error(result.error || 'Teslim başarısız.');
         if (examId === currentExamId) {
             submitted = true;
+            pendingDrafts.clear();
+            persistDrafts();
             document.getElementById('draftSaveError').hidden = true;
             document.getElementById('overlayEnded').classList.add('active');
             showToast('Cevaplarınız teslim edildi.', 'success');
@@ -709,8 +783,8 @@ let pollPending = false;
 let processEvents = Promise.resolve();
 
 function canEdit() {
-    return _lastExamState === 'running' && hydrated && !submitted
-        && submittingExamId !== currentExamId && examTimeSeconds > 0;
+    return _lastExamState === 'running' && hydrated && rulesRead && !submitted
+        && submittingExamId !== currentExamId && activeDeadline > Date.now() / 1000 + serverClockOffset;
 }
 
 function reportProcessEvent(kind) {
@@ -733,14 +807,24 @@ async function doPoll() {
         const query = question ? '?' + new URLSearchParams({
             exam_id: currentExamId, question_id: 'q' + question.id
         }) : '';
-        const res = await fetch('/api/client/exam/status' + query);
+        const requestedAt = Date.now() / 1000;
+        const endpoint = questions.length ? 'heartbeat' : 'status';
+        const res = await fetch('/api/client/exam/' + endpoint + query);
         if (res.status === 401) {
             window.location.href = '/login';
             return;
         }
-        if (res.ok) handleExamStatus(await res.json());
+        if (!res.ok) throw new Error('Sınav durumu alınamadı.');
+        const status = await res.json();
+        const reconnecting = !document.getElementById('reconnectBanner').hidden;
+        if (Number.isFinite(status.server_time)) {
+            serverClockOffset = status.server_time - (requestedAt + Date.now() / 1000) / 2;
+        }
+        document.getElementById('reconnectBanner').hidden = true;
+        handleExamStatus(status);
+        if (reconnecting && hydrated) flushDrafts();
     } catch {
-        // Retry on the next status poll.
+        document.getElementById('reconnectBanner').hidden = false;
     } finally {
         pollPending = false;
     }
@@ -758,25 +842,51 @@ function handleExamStatus(status) {
         pendingPreview = null;
         writes = Promise.resolve();
         userCode = {};
-        savedAnswers.clear();
+        pendingDrafts.clear();
+        warnedMinutes.clear();
+        rulesRead = false;
+        try {
+            rulesRead = sessionStorage.getItem(draftStorageKey() + '.rules') === 'read';
+        } catch {
+            // Ask for acknowledgement when session storage is unavailable.
+        }
         questions.length = 0;
         document.getElementById('researchConsent').checked = false;
         document.getElementById('draftSaveError').hidden = true;
     }
+    const previous = examTimeSeconds;
+    if (_lastExamState === 'running' && (status.state === 'paused' || status.state === 'ended')) {
+        flushDrafts(true);
+    }
     _lastExamState = status.state;
+    activeDeadline = status.state === 'running'
+        ? status.deadline ?? Date.now() / 1000 + serverClockOffset + status.remaining_seconds
+        : null;
     submitted = submitted || status.submitted;
     if (status.remaining_seconds >= 0) examTimeSeconds = Math.ceil(status.remaining_seconds);
-    if (status.state === 'running' && !submitted && !questions.length && status.question_order.length) {
+    warnRemaining(previous);
+    const recoverable = status.state === 'running' || status.state === 'paused' || status.pending_close;
+    if (recoverable && !submitted && !questions.length && status.question_order?.length) {
         _loadQuestionsFromApi(status.questions, examData, status.question_order);
     }
-    if (status.state === 'running' && !submitted && !hydrated && !restoring && questions.length) {
+    if (recoverable && !submitted && !hydrated && !restoring && questions.length) {
         restoreCodesFromTimeMachine();
+    }
+    if (submitted || (status.state === 'ended' && !status.pending_close)) {
+        pendingDrafts.clear();
+        persistDrafts();
+    } else if (hydrated && status.pending_close) {
+        flushDrafts(true);
     }
 
     document.getElementById('overlayWaiting').classList.toggle('active', status.state === 'idle');
     document.getElementById('overlayPaused').classList.toggle('active', status.state === 'paused' && !submitted);
     document.getElementById('overlayEnded').classList.toggle('active', status.state === 'ended' || submitted);
     document.getElementById('researchConsentRow').hidden = !status.research_opt_in;
+    document.getElementById('integrityDisclosure').textContent =
+        status.integrity_disclosure || 'Sınav güvenliği için kod geçmişi, odak ve pano olayları ile IP adresiniz kaydedilir. İnceleme işaretleri öğretim elemanı tarafından değerlendirilir.';
+    document.getElementById('researchDisclosure').textContent =
+        status.research_disclosure || 'Araştırmaya katılım gönüllüdür ve notunuzu etkilemez. Veriler dışa aktarılana kadar tercihinizi değiştirebilirsiniz.';
     const consent = document.getElementById('researchConsent');
     if (!consent.disabled) consent.checked = Boolean(status.research_consent);
     const resources = document.getElementById('examResources');
@@ -793,6 +903,10 @@ function handleExamStatus(status) {
         resources.replaceChildren();
     }
     resources.hidden = resources.childElementCount === 0;
+    const rules = document.getElementById('examRulesDialog');
+    if (!rulesRead && recoverable && status.state !== 'ended' && !submitted && !rules.open) {
+        rules.showModal();
+    }
     updateExamControls();
 
     if (status.state === 'running' && !submitted && examTimeSeconds > 0) {
@@ -824,6 +938,7 @@ function updateExamControls() {
     document.querySelector('.btn-finish-exam').disabled = !enabled;
     const run = document.getElementById('btnRunCode');
     run.disabled = !enabled || Boolean(pendingPreview);
+    document.getElementById('btnCustomInput').disabled = run.disabled;
     run.innerHTML = pendingPreview
         ? '<i class="bi bi-hourglass-split"></i> Çalıştırılıyor...'
         : '<i class="bi bi-play-fill"></i> Çalıştır';
@@ -892,7 +1007,7 @@ function _loadQuestionsFromApi(questionsObj, examData, order) {
         questions.push({
             id: key,
             title: q.title || `Soru ${key}`,
-            difficulty: 'medium',
+            difficulty: ['easy', 'medium', 'hard'].includes(q.difficulty) ? q.difficulty : null,
             points: q.points || 0,
             category: funcName ? 'Fonksiyon' : '',
             description: q.description || '',
@@ -929,29 +1044,57 @@ let _autosaveInterval = null;
 function startTimeMachineAutosave() {
     if (_autosaveInterval) return;
     _autosaveInterval = setInterval(() => {
-        if (!monacoEditor || !canEdit()) return;
-        saveCurrentCode();
-        const examId = currentExamId;
-        writes = writes.then(async () => {
-            if (examId !== currentExamId || !canEdit()) return;
-            const answers = [];
-            for (const q of questions) {
-                const code = userCode[q.id + '_' + currentLanguage];
-                if (code !== undefined && savedAnswers.get(q.id) !== code) {
-                    answers.push({ question_id: 'q' + q.id, code });
-                }
-            }
-            if (!answers.length) return;
-            const response = await postJson('/api/client/save_code', { exam_id: examId, answers });
-            if (!response.ok) throw new Error('Autosave failed');
-            if (examId === currentExamId) {
-                for (const answer of answers) savedAnswers.set(answer.question_id.slice(1), answer.code);
-                document.getElementById('draftSaveError').hidden = true;
-            }
-        }).catch(() => {
-            if (examId === currentExamId && canEdit()) document.getElementById('draftSaveError').hidden = false;
-        });
+        if (canEdit()) flushDrafts();
     }, 10000);
+}
+
+function draftStorageKey() {
+    return 'examide.drafts.' + document.body.dataset.studentNo + '.' + currentExamId;
+}
+
+function persistDrafts() {
+    try {
+        const key = draftStorageKey();
+        if (pendingDrafts.size) localStorage.setItem(key, JSON.stringify([...pendingDrafts.values()]));
+        else localStorage.removeItem(key);
+    } catch {
+        // Saving to the server still works when browser storage is unavailable.
+    }
+}
+
+function acknowledgeDrafts(answers) {
+    for (const answer of answers) {
+        const id = answer.question_id.slice(1);
+        if (pendingDrafts.get(id)?.edited_at === answer.edited_at) pendingDrafts.delete(id);
+    }
+    persistDrafts();
+}
+
+function flushDrafts(urgent = false) {
+    if (!hydrated || !pendingDrafts.size || submitted) return;
+    const examId = currentExamId;
+    const answers = [...pendingDrafts.values()];
+    const send = async () => {
+        if (examId !== currentExamId || submitted) return;
+        const save = async (batch, keepalive) => {
+            const response = await postJson('/api/client/save_code', { exam_id: examId, answers: batch }, keepalive);
+            if (!response.ok) throw new Error('Kaydedilemedi');
+            if (examId === currentExamId) acknowledgeDrafts(batch);
+        };
+        try {
+            const size = new TextEncoder().encode(JSON.stringify({ exam_id: examId, answers })).length;
+            if (urgent && size > 60 * 1024) {
+                await save(answers, false);
+            } else {
+                await save(answers, urgent);
+            }
+            if (examId === currentExamId) document.getElementById('draftSaveError').hidden = true;
+        } catch {
+            if (examId === currentExamId) document.getElementById('draftSaveError').hidden = false;
+        }
+    };
+    if (urgent) send();
+    else writes = writes.then(send);
 }
 
 async function restoreCodesFromTimeMachine() {
@@ -965,11 +1108,24 @@ async function restoreCodesFromTimeMachine() {
         for (const [key, snapshot] of Object.entries(saved)) {
             const id = key.slice(1);
             userCode[id + '_' + (snapshot.lang || currentLanguage)] = snapshot.code;
-            savedAnswers.set(id, snapshot.code);
+        }
+        try {
+            const drafts = JSON.parse(localStorage.getItem(draftStorageKey()) || '[]');
+            for (const draft of drafts) {
+                const id = draft.question_id.slice(1);
+                if (!questions.some(q => q.id === id) || typeof draft.code !== 'string'
+                    || !Number.isFinite(draft.edited_at) || draft.edited_at <= (saved[draft.question_id]?.edited_at || 0)) continue;
+                pendingDrafts.set(id, draft);
+                userCode[id + '_' + currentLanguage] = draft.code;
+            }
+            persistDrafts();
+        } catch {
+            // An invalid local draft does not prevent the server draft from loading.
         }
         hydrated = true;
         loadCodeForCurrentQuestion();
         updateExamControls();
+        flushDrafts();
     } catch {
         // Retry on the next status poll.
     } finally {

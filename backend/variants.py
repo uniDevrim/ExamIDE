@@ -8,7 +8,7 @@ import random
 import re
 from string import Template
 
-from .sandbox import LANGUAGES
+from .sandbox import DEFAULT_RUN_MEMORY, LANGUAGES
 
 ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -96,6 +96,11 @@ def validate_question_metadata(key, question, language):
         valid_timeout = False
     if not valid_timeout:
         raise invalid("run-time-limit")
+    memory = question.get("memory-limit", DEFAULT_RUN_MEMORY)
+    if type(memory) is not int or not 64 <= memory <= 512:
+        raise invalid("memory-limit")
+    if "difficulty" in question and question["difficulty"] not in ("easy", "medium", "hard"):
+        raise invalid("difficulty")
     points = question.get("points", 0)
     if type(points) not in (int, float) or not 0 <= points <= 10000:
         raise invalid("points")
@@ -106,6 +111,7 @@ def validate_question(key, question, language):
     tests = question.get("test-cases", [])
     if not isinstance(tests, list) or len(tests) > 50 or any(
         not isinstance(test, dict) or "input" not in test or not ({"expected", "output"} & test.keys())
+        or ("visible" in test and type(test["visible"]) is not bool)
         for test in tests
     ):
         raise InvalidQuestion(f"Question {key}: invalid test-cases")
@@ -113,6 +119,12 @@ def validate_question(key, question, language):
         json.dumps(tests, allow_nan=False)
     except (ValueError, TypeError) as exc:
         raise InvalidQuestion(f"Question {key}: invalid test-cases") from exc
+
+
+def public_cases(tests):
+    if any("visible" in test for test in tests):
+        return [test for test in tests if test.get("visible") is True]
+    return tests[:2]
 
 
 def valid_id(value):
@@ -221,6 +233,10 @@ def validate_exam(exam, language):
         raise ValueError("Invalid exam ID")
     if any(type(exam.get(flag, False)) is not bool for flag in ("shuffle_questions", "research_opt_in")):
         raise ValueError("Exam feature flags must be true or false")
+    for field, maximum in (("integrity_disclosure", 20_000), ("research_disclosure", 20_000),
+                           ("consent_version", 80)):
+        if field in exam and (not isinstance(exam[field], str) or not 1 <= len(exam[field]) <= maximum):
+            raise ValueError(f"Invalid {field}")
     duration_seconds(exam.get("time", ""))
     resources = exam.get("resources", {})
     if not isinstance(resources, dict) or len(resources) > 10 or any(

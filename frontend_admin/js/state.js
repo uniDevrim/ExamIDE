@@ -4,6 +4,7 @@
         let examState = 'idle';   // idle | running | paused | ended
         let loadedFile = null;
         let examActionPending = false;
+        let examClosing = false;
         let timerInterval = null;
         let globalExamId = null;
 
@@ -22,7 +23,7 @@
 
             if (examActionPending) return;
             if (examState === 'idle' || examState === 'ended') {
-                start.disabled = !loadedFile?.data;
+                start.disabled = examClosing || !loadedFile?.data;
             } else if (examState === 'running') {
                 pause.disabled = false;
                 end.disabled = false;

@@ -31,11 +31,11 @@ def create_runner(sandbox, token):
         if not secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
             return jsonify(error="Unauthorized"), 401
         try:
-            language, source, inputs, function, timeout = decode_request(request.get_json(silent=True))
+            language, source, inputs, options = decode_request(request.get_json(silent=True))
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
         try:
-            runs = sandbox.execute(language, source, inputs, function=function, timeout=timeout)
+            runs = sandbox.execute(language, source, inputs, **options)
         except OutputLimitExceeded:
             return jsonify(error="Compiler output exceeded its limit"), 422
         except SandboxUnavailable:

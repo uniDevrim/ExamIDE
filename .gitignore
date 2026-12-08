@@ -6,7 +6,6 @@ backend/.env
 frontend_client/config.js
 .DS_Store
 Thumbs.db
-to-do.txt
 .env
 nginx/tls/
 .vscode/

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import secrets
+from datetime import datetime
 from pathlib import Path
 
 from flask import Blueprint, Response, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -193,13 +194,58 @@ def get_results(exam_id):
     return jsonify(list(results.values()))
 
 
+@admin_bp.get("/exam/<exam_id>/grades.csv")
+def export_grades(exam_id):
+    if not valid_id(exam_id):
+        return jsonify(error="Invalid exam identifier"), 400
+    report = tm.grading_report(exam_id)
+    questions = sorted({
+        key for row in report
+        for key in ({"q" + key for key in row["work"].get("questions", {})}
+                    | {question["question_id"] for question in row["result"].get("questions", [])})
+    })
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["student_no", "ad", "soyad", *questions, "total", "submitted_at", "graded_at", "flags_count"])
+    for row in report:
+        result = row["result"]
+        student = row["student_no"]
+        scores = {q["question_id"]: q.get("score") for q in result.get("questions", [])}
+        flags = review_flags(tm.process_history(exam_id, student))
+        names = [row["first_name"] or "", row["last_name"] or ""]
+        safe_names = ["'" + name if name.lstrip().startswith(("=", "+", "-", "@")) else name for name in names]
+        writer.writerow([
+            student, *safe_names, *(scores.get(q) for q in questions), result.get("score"),
+            result.get("submitted_at", row["work"].get("submitted_at")), result.get("graded_at"), len(flags),
+        ])
+    return send_file(io.BytesIO(output.getvalue().encode("utf-8-sig")),
+                     download_name=f"{exam_id}-grades.csv", mimetype="text/csv", as_attachment=True)
+
+
+@admin_bp.get("/exam/<exam_id>/grading")
+def grading_summary(exam_id):
+    if not valid_id(exam_id):
+        return jsonify(error="Invalid exam identifier"), 400
+    report = tm.grading_report(exam_id)
+    results = [row["result"] for row in report if row["result"]]
+    graded = [datetime.fromisoformat(result["graded_at"]) for result in results if result.get("graded_at")]
+    started = [datetime.fromisoformat(result["grading_started_at"])
+               for result in results if result.get("grading_started_at")]
+    return jsonify(
+        pending=len(report) - len(results), finished=len(results),
+        grading_seconds=sum(result.get("grading_seconds", 0) for result in results),
+        elapsed_seconds=(max(graded) - min(started)).total_seconds() if graded and started else None,
+    )
+
+
 @admin_bp.get("/exam/<exam_id>/progsnap2")
 def export_progsnap2(exam_id):
     secret = os.getenv("EXAMIDE_RESEARCH_KEY", "")
     if not valid_id(exam_id) or len(secret) < 32:
         return jsonify(error="Research export unavailable"), 404
     with exam.lock:
-        if exam_id == exam.exam_id and exam.exam_state != "ended":
+        exam.refresh_state()
+        if exam_id == exam.exam_id and (exam.exam_state != "ended" or exam.pending_close):
             return jsonify(error="Export is available after the exam closes"), 409
         if not tm.participants(exam_id, consenting_only=True):
             return jsonify(error="No consenting participants"), 404
@@ -209,7 +255,7 @@ def export_progsnap2(exam_id):
 
 @admin_bp.get("/timemachine/status")
 def timemachine_status():
-    return jsonify(tm.get_db_stats())
+    return jsonify(**tm.get_db_stats(), last_backup_at=exam.last_backup_at)
 
 
 @admin_bp.post("/timemachine/restore")
@@ -233,7 +279,8 @@ def student_live_code(student_no):
 def timemachine_reset():
     full = request.path.endswith("/full_reset")
     with exam.lock:
-        if exam.exam_state in {"running", "paused"}:
+        exam.refresh_state()
+        if exam.exam_state in {"running", "paused"} or exam.pending_close:
             return jsonify(error="Close the active exam before resetting"), 409
         tm.reset_db()
         if full:

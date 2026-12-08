@@ -65,24 +65,14 @@
             document.getElementById('tmNewExamOverlay').classList.remove('visible');
         }
 
-        /** Kullanıcı "Evet, Yeni Sınav" dedi → DB + geçmiş temizle */
+        /** Önceki oturumu kapatır ve yeni sınav için hazırlık panelini açar. */
         async function tmConfirmNewExam() {
             tmCloseNewExamModal();
+            if (!await applyExamAction('end_exam')) return;
             sessionStorage.setItem('tm_resolved', 'true');
             document.getElementById('tmStartupOverlay').classList.remove('visible');
-            try {
-                const res = await fetch('/api/admin/timemachine/full_reset', { method: 'POST' });
-                const data = await res.json();
-                if (data.status === 'full_reset') {
-                    showToast('🗑️ Eski veriler silindi — yeni sınav hazır!', 'success');
-                    tmRefreshStats();
-                    setTimeout(() => location.reload(), 1000);
-                } else {
-                    showToast('❌ Sıfırlama hatası: ' + (data.error || '?'), 'danger');
-                }
-            } catch(e) {
-                showToast('❌ Bağlantı hatası', 'danger');
-            }
+            showToast('Önceki sınav kapatıldı. Son kayıtlar alındıktan sonra yeni sınavı başlatabilirsiniz.', 'success');
+            tmRefreshStats();
         }
 
 
@@ -108,6 +98,9 @@
             document.getElementById('tmStateVal').textContent    = stateMap[data.session_state] || data.session_state || '—';
             document.getElementById('tmStudentCount').textContent = data.student_count ?? '—';
             document.getElementById('tmSnapshotCount').textContent = data.snapshot_count ?? '—';
+            const backup = document.getElementById('tmLastBackup');
+            backup.hidden = !data.last_backup_at;
+            if (data.last_backup_at) backup.textContent = 'Son doğrulanmış yedek ' + new Date(data.last_backup_at).toLocaleString('tr-TR');
             document.getElementById('tmExamId').textContent      = data.exam_id || '—';
             document.getElementById('tmLastUpdate').textContent  = 'Son güncelleme: ' + new Date().toLocaleTimeString('tr-TR');
 
@@ -127,7 +120,7 @@
 
         /** DB'yi sıfırla — önce confirm modal */
         function tmConfirmReset() {
-            if (!confirm('TimeMachine veritabanını sıfırlamak istediğinizden emin misiniz?\nTüm snapshot ve öğrenci verileri silinir!')) return;
+            if (!confirm('Tüm oturum kayıtları, notlar, öğrenci listeleri ve kod geçmişi silinsin mi?')) return;
             fetch('/api/admin/timemachine/full_reset', { method: 'POST' })
                 .then(r => r.json())
                 .then(data => {

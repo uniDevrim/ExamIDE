@@ -52,7 +52,7 @@ def create_app(*, start_workers=True):
         if session.get("is_admin") or "user" in session:
             return
         if request.path.startswith("/api/"):
-            return jsonify(error="Unauthorized"), 401
+            return jsonify(error="Öğrenci girişi gerekli.", code="student_login_required"), 401
         return redirect(url_for("auth.login"))
 
     @app.get("/healthz")

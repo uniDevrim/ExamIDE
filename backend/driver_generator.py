@@ -46,7 +46,7 @@ def generate_python_driver(student_code: str, function_name: str) -> str:
     her testin sonucunu fd 3'e JSON dizisi olarak yazar.
     Öğrencinin print çıktılarını test bazında yakalar.
     """
-    driver_template = f'''import sys
+    return f'''import sys
 import json
 import io
 import os
@@ -54,93 +54,52 @@ import os
 __result_stream = os.fdopen(3, "w", encoding="utf-8", closefd=False)
 __nonce = os.environ["EXAMIDE_NONCE"]
 
-def __emit(rows):
-    __result_stream.write(__nonce + "\\n" + json.dumps(rows, ensure_ascii=False, allow_nan=False) + "\\n")
-    __result_stream.flush()
-
-__real_stdout = sys.stdout
-__real_stderr = sys.stderr
-
-# Modül seviyesinde öğrencinin yaptığı printleri yakalamak için stdout yönlendirilir
-__module_stdout = io.StringIO()
-sys.stdout = __module_stdout
-
-# --- Öğrenci Kodu Başlangıcı ---
-{student_code}
-# --- Öğrenci Kodu Sonu ---
-
-# Öğrenci kodu yüklendikten sonra stdout eski haline getirilir
-sys.stdout = __real_stdout
+def __error(kind, message):
+    return {{"status": "error", "error_type": kind, "message": message}}
 
 def __run_driver():
-    raw_input = sys.stdin.read()
-    if not raw_input.strip():
-        __emit([])
-        return
-
+    test_cases = json.load(sys.stdin)
+    sys.stdin = sys.__stdin__ = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    namespace = {{"__name__": "student_solution", "__file__": "solution.py"}}
+    module_out = sys.stdout = io.StringIO()
+    load_error = None
     try:
-        test_cases = json.loads(raw_input)
-    except Exception as e:
-        err_res = [{{
-            "index": 0,
-            "status": "error",
-            "error_type": "input_parse",
-            "message": f"Test verisi parse edilemedi: {{str(e)}}",
-            "stdout": __module_stdout.getvalue()
-        }}]
-        __emit(err_res)
-        return
-
-    results = []
-    func = globals().get({repr(function_name)})
-    if not callable(func):
-        for i in range(len(test_cases)):
-            results.append({{
-                "index": i,
-                "status": "error",
-                "error_type": "runtime",
-                "message": f"{function_name} fonksiyonu bulunamadı veya çağrılabilir değil.",
-                "stdout": __module_stdout.getvalue() if i == 0 else ""
-            }})
-        __emit(results)
-        return
-
-    module_top_out = __module_stdout.getvalue()
-
-    for i, tc in enumerate(test_cases):
-        args = tc.get("input", [])
-        if not isinstance(args, (list, tuple)):
-            args = [args]
-
-        captured_out = io.StringIO()
-        sys.stdout = captured_out
+        compiled = compile({student_code!r}, "solution.py", "exec", dont_inherit=True)
+    except SyntaxError as error:
+        load_error = __error("compilation", f"Satır {{error.lineno}}: {{error.msg}}")
+    else:
         try:
-            res = func(*args)
-            test_stdout = (module_top_out if i == 0 else "") + captured_out.getvalue()
-            results.append({{
-                "index": i,
-                "status": "success",
-                "output": res,
-                "stdout": test_stdout
-            }})
-        except Exception as err:
-            test_stdout = (module_top_out if i == 0 else "") + captured_out.getvalue()
-            results.append({{
-                "index": i,
-                "status": "error",
-                "error_type": "runtime",
-                "message": str(err),
-                "stdout": test_stdout
-            }})
-        finally:
-            sys.stdout = __real_stdout
+            exec(compiled, namespace)
+        except BaseException as error:
+            load_error = __error("runtime", f"{{type(error).__name__}}: {{error}}")
+    func = namespace.get({function_name!r})
+    if load_error is None and not callable(func):
+        load_error = __error("runtime", {f"{function_name} fonksiyonu bulunamadı."!r})
 
-    __emit(results)
+    rows = []
+    for index, case in enumerate(test_cases):
+        row = load_error.copy() if load_error else {{}}
+        captured = sys.stdout = io.StringIO()
+        if not row:
+            args = case.get("input", [])
+            try:
+                output = func(*(args if isinstance(args, list) else [args]))
+                row = {{"status": "success", "output": output}}
+            except BaseException as error:
+                row = __error("runtime", f"{{type(error).__name__}}: {{error}}")
+        diagnostics = (module_out.getvalue() if index == 0 else "") + captured.getvalue()
+        try:
+            encoded = json.dumps(dict(row, index=index, stdout=diagnostics), allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            row = __error("unserializable_return", "Dönüş değeri JSON biçimine dönüştürülemiyor.")
+            encoded = json.dumps(dict(row, index=index, stdout=diagnostics))
+        rows.append(encoded)
+    __result_stream.write(__nonce + "\\n[" + ",".join(rows) + "]\\n")
+    __result_stream.flush()
 
 if __name__ == "__main__":
     __run_driver()
 '''
-    return driver_template
 
 
 def generate_cpp_driver(student_code: str, function_name: str, parameters: List[Dict[str, Any]], return_type: str) -> str:
