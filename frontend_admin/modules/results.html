@@ -6,6 +6,10 @@
                 Sonuçlar ve Değerlendirme
             </div>
             <div style="display:flex; align-items:center; gap:10px;">
+                <button class="btn btn-sm btn-outline-secondary"
+                        onclick="event.stopPropagation(); downloadResearchExport();">
+                    ProgSnap2
+                </button>
                 <button class="btn btn-sm btn-outline-primary" style="padding: 2px 8px; font-size: 0.8rem;" onclick="event.stopPropagation(); loadResults();">
                     <i class="bi bi-arrow-clockwise"></i> Yenile
                 </button>
@@ -19,7 +23,7 @@
                         <tr>
                             <th>Öğrenci No</th>
                             <th>Teslim Zamanı</th>
-                            <th>Çözülen Soru Sayısı</th>
+                            <th>Puan</th>
                             <th>Aksiyon</th>
                         </tr>
                     </thead>

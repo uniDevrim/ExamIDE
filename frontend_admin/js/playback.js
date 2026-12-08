@@ -39,6 +39,7 @@
             document.getElementById('playbackStudentNo').textContent = _pbStudentNo;
             document.getElementById('playbackStatus').textContent = 'Yükleniyor...';
             document.getElementById('playbackCode').value = '';
+            document.getElementById('playbackFlags').replaceChildren();
 
             // Show live mode UI, hide history slider
             _pbSetLiveMode();
@@ -145,11 +146,15 @@
 
         async function _pbFetchHistory(preserveCurrentFrame = false) {
             if (!_pbStudentNo || !_pbExamId) return;
+            const student = _pbStudentNo;
+            const exam = _pbExamId;
             try {
-                const res = await fetch(`/api/admin/playback/${encodeURIComponent(_pbExamId)}/${encodeURIComponent(_pbStudentNo)}`);
+                const res = await fetch(`/api/admin/playback/${encodeURIComponent(exam)}/${encodeURIComponent(student)}`);
                 if (!res.ok) return;
                 const data = await res.json();
+                if (student !== _pbStudentNo || exam !== _pbExamId) return;
                 _pbHistoryData = data.questions || {};
+                renderPlaybackFlags(data.flags || []);
                 if (_pbHistoryMode) {
                     _pbShowHistoryForQuestion(preserveCurrentFrame);
                 }
@@ -157,6 +162,27 @@
                 _pbRenderTabs();
             } catch (err) {
                 // History not available yet — that's fine
+            }
+        }
+
+        function renderPlaybackFlags(flags) {
+            const labels = {
+                block_insertion: 'Ani kod ekleme', writing_rate: 'Yüksek yazma hızı',
+                post_focus_insertion: 'Odak dönüşü sonrası kod ekleme', focus_gap: 'Odak kaybı',
+                paste: 'Yapıştırma girişimi', cut: 'Kesme girişimi', copy: 'Kopyalama girişimi',
+                reference: 'Sınav kaynağı açıldı'
+            };
+            const list = document.getElementById('playbackFlags');
+            list.replaceChildren();
+            for (const flag of flags) {
+                const item = document.createElement('li');
+                const detail = flag.seconds !== undefined ? flag.seconds + ' sn' :
+                    flag.characters !== undefined ? flag.characters + ' karakter' : '';
+                item.textContent = [
+                    new Date(flag.timestamp).toLocaleTimeString('tr-TR'),
+                    flag.question_id, labels[flag.kind], detail
+                ].filter(Boolean).join(' · ');
+                list.append(item);
             }
         }
 

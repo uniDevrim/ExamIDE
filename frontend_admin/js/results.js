@@ -3,6 +3,25 @@
         // ==========================================
         let allResults = [];
 
+        function resultText(value) {
+            return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+
+        async function downloadResearchExport() {
+            if (!globalExamId) return;
+            const response = await fetch('/api/admin/exam/' + encodeURIComponent(globalExamId) + '/progsnap2');
+            if (!response.ok) {
+                showToast('Bu sınav için araştırma dışa aktarımı kullanılamıyor.', 'danger');
+                return;
+            }
+            const url = URL.createObjectURL(await response.blob());
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = globalExamId + '-progsnap2.zip';
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
         function loadResults() {
             if (typeof globalExamId === 'undefined' || !globalExamId) return;
             fetch(`/api/admin/exam/${globalExamId}/results`)
@@ -29,11 +48,11 @@
             empty.style.display = 'none';
             list.innerHTML = allResults.map((r, i) => `
                 <tr>
-                    <td><span class="badge bg-secondary">${r.student_id}</span></td>
-                    <td style="color: var(--text-muted); font-size: 0.9rem;">${r.submitted_at}</td>
-                    <td>${r.questions ? r.questions.length : 0} Soru</td>
+                    <td><span class="badge bg-secondary">${resultText(r.student_id)}</span></td>
+                    <td style="color: var(--text-muted); font-size: 0.9rem;">${resultText(r.submitted_at)}</td>
+                    <td>${r.grading === 'pending' ? 'Puanlanıyor' : r.score === undefined ? '—' : r.score + ' / ' + r.max_points}</td>
                     <td>
-                        <button class="btn btn-sm btn-outline-primary" onclick="viewResultDetail(${i})">
+                        <button class="btn btn-sm btn-outline-primary" onclick="viewResultDetail(${i})" ${r.grading === 'pending' ? 'disabled' : ''}>
                             <i class="bi bi-eye"></i> Kodu İncele
                         </button>
                     </td>
@@ -47,8 +66,10 @@
             
             let html = `
                 <div style="margin-bottom: 20px; padding: 15px; background: rgba(59,130,246,0.1); border-radius: 8px;">
-                    <h5 style="margin:0; color: var(--accent-primary);">Öğrenci: ${r.student_id}</h5>
-                    <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 5px;">Teslim: ${r.submitted_at}</div>
+                    <h5 style="margin:0; color: var(--accent-primary);">Öğrenci: ${resultText(r.student_id)}</h5>
+                    <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 5px;">Teslim: ${resultText(r.submitted_at)}</div>
+                    ${r.grading_seconds === undefined ? '' :
+                        '<div>Değerlendirme süresi ' + resultText(r.grading_seconds) + ' sn</div>'}
                 </div>
             `;
 
@@ -72,12 +93,12 @@
                             if (isObj) {
                                 const expStr = t.expected !== undefined ? JSON.stringify(t.expected) : '';
                                 const actStr = t.actual !== undefined ? JSON.stringify(t.actual) : '';
-                                const errMsg = t.error_message ? `<div style="color:var(--accent-danger); font-size:0.75rem; margin-top:3px;"><i class="bi bi-exclamation-triangle"></i> ${t.error_message}</div>` : '';
+                                const errMsg = t.error_message ? `<div style="color:var(--accent-danger); font-size:0.75rem; margin-top:3px;"><i class="bi bi-exclamation-triangle"></i> ${resultText(t.error_message)}</div>` : '';
                                 
                                 details = `
                                     <div style="font-size:0.8rem; margin-top:3px; font-family: monospace;">
-                                        <span style="color:var(--text-muted);">Beklenen:</span> <code style="color:var(--text-primary);">${expStr}</code>
-                                        ${!passed && actStr ? ` | <span style="color:var(--accent-danger);">Alınan:</span> <code style="color:var(--accent-danger);">${actStr}</code>` : ''}
+                                        <span style="color:var(--text-muted);">Beklenen:</span> <code style="color:var(--text-primary);">${resultText(expStr)}</code>
+                                        ${!passed && actStr ? ` | <span style="color:var(--accent-danger);">Alınan:</span> <code style="color:var(--accent-danger);">${resultText(actStr)}</code>` : ''}
                                         ${errMsg}
                                     </div>
                                 `;
@@ -98,7 +119,7 @@
                                         <span style="font-weight:600; font-size:0.85rem; color:${color};">
                                             <i class="bi ${icon}"></i> Test ${idx + 1}
                                         </span>
-                                        ${isObj && t.error_type ? `<span style="font-size:0.75rem; padding:2px 8px; border-radius:4px; background:${badgeBg}; color:${color}; font-weight:500;">${t.error_type}</span>` : ''}
+                                        ${isObj && t.error_type ? `<span style="font-size:0.75rem; padding:2px 8px; border-radius:4px; background:${badgeBg}; color:${color}; font-weight:500;">${resultText(t.error_type)}</span>` : ''}
                                     </div>
                                     ${details}
                                     ${stdoutHtml}
@@ -111,9 +132,10 @@
                     html += `
                         <div style="margin-bottom: 30px; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden;">
                             <div style="background: var(--bg-secondary); padding: 15px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center;">
-                                <h6 style="margin: 0; color: var(--text-primary);">Soru ${q.question_id}</h6>
+                                <h6 style="margin: 0; color: var(--text-primary);">Soru ${resultText(q.question_id)}</h6>
                                 <span style="font-size: 0.85rem; font-weight: 600; color: ${passedTests === totalTests && totalTests > 0 ? 'var(--accent-success)' : 'var(--accent-danger)'};">
                                     ${passedTests}/${totalTests} Test Başarılı
+                                    ${q.score === undefined ? '' : ' · ' + q.score + ' / ' + q.max_points + ' puan'}
                                 </span>
                             </div>
                             <div style="padding: 15px; background: var(--bg-editor); overflow-x: auto;">

@@ -1,64 +1,36 @@
         /* ─────────────────────────────────────
            Exam Actions
         ───────────────────────────────────── */
-        async function startExam() {
-            examState = 'running';
-            examStartTime = Date.now();
-            pauseOffset = 0;
-            globalExamId = loadedFile?.data?.exam_id || 'exam_001';
-
-            setExamStateBadge('running');
-            updateButtons();
-            startTimer();
-            showToast('Sınav başlatıldı!', 'success');
-
-            // API call (non-blocking)
+        async function applyExamAction(action, body) {
             try {
-                const body = {
-                    language: loadedFile?.data?.language || 'python',
-                    exam_data: loadedFile?.data || null
-                };
-                const res = await fetch('/api/admin/start_exam', {
+                const response = await fetch('/api/admin/' + action, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body)
+                    headers: body ? { 'Content-Type': 'application/json' } : {},
+                    body: body ? JSON.stringify(body) : undefined
                 });
-                const result = await res.json();
-                if (!res.ok) showToast(result.error || 'Başlatma hatası.', 'danger');
-            } catch (e) { console.warn('start_exam API hatasyı:', e); }
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'İşlem başarısız.');
+                if (result.exam_id) globalExamId = result.exam_id;
+                await restoreExamState();
+                if (action === 'end_exam') loadResults();
+            } catch (error) {
+                showToast(error.message, 'danger');
+            }
         }
 
-        async function pauseExam() {
-            examState = 'paused';
-            pauseStart = Date.now();
-
-            setExamStateBadge('paused');
-            updateButtons();
-
-            const statusEl = document.getElementById('examStatusTimer');
-            statusEl.textContent = 'Duraklatıldı';
-            statusEl.style.color = 'var(--accent-warning)';
-            document.getElementById('elapsedTimer').className = 'timer-value paused';
-
-            showToast('Sınav duraklatıldı.', 'warning');
-            try { await fetch('/api/admin/pause_exam', { method: 'POST' }); } catch { }
+        function startExam() {
+            return applyExamAction('start_exam', {
+                language: loadedFile?.data?.language || 'python',
+                exam_data: loadedFile?.data || null
+            });
         }
 
-        async function resumeExam() {
-            if (pauseStart) pauseOffset += Date.now() - pauseStart;
-            pauseStart = null;
-            examState = 'running';
+        function pauseExam() {
+            return applyExamAction('pause_exam');
+        }
 
-            setExamStateBadge('running');
-            updateButtons();
-
-            const statusEl = document.getElementById('examStatusTimer');
-            statusEl.textContent = 'Aktif';
-            statusEl.style.color = 'var(--accent-success)';
-            document.getElementById('elapsedTimer').className = 'timer-value running';
-
-            showToast('Sınav devam ettiriliyor.', 'info');
-            try { await fetch('/api/admin/resume_exam', { method: 'POST' }); } catch { }
+        function resumeExam() {
+            return applyExamAction('resume_exam');
         }
 
         function confirmEndExam() {
@@ -71,20 +43,7 @@
 
         async function endExam() {
             closeConfirmModal();
-            examState = 'ended';
-            stopTimer();
-
-            setExamStateBadge('ended');
-            updateButtons();
-
-            const statusEl = document.getElementById('examStatusTimer');
-            statusEl.textContent = 'Sona Erdi';
-            statusEl.style.color = 'var(--accent-danger)';
-            document.getElementById('elapsedTimer').className = 'timer-value';
-            document.getElementById('elapsedTimer').style.color = 'var(--accent-danger)';
-
-            showToast('Sınav sona erdirildi.', 'danger', 4000);
-            try { await fetch('/api/admin/end_exam', { method: 'POST' }); } catch { }
+            await applyExamAction('end_exam');
         }
 
         // Close modal on overlay click
@@ -136,12 +95,13 @@
                 const timerEl  = document.getElementById('elapsedTimer');
                 const statusEl = document.getElementById('examStatusTimer');
 
+                stopTimer();
                 if (state === 'running') {
                     // started_at + elapsed hesapla
                     if (status.started_at) {
                         const startedAt  = new Date(status.started_at);
                         examStartTime    = startedAt.getTime();
-                        pauseOffset      = 0; // pause bilgisi elimizde yok, 0 al
+                        pauseOffset = (Date.now() - examStartTime) - status.elapsed_seconds * 1000;
 
                         timerEl.className    = 'timer-value running';
                         statusEl.textContent = 'Aktif';
