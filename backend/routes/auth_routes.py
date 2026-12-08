@@ -70,7 +70,7 @@ def login():
             eligible = valid_student_no(student) and pool_manager.exam_state != "idle"
             roster = tm.roster_student(exam_id, student) if eligible else None
             expected = roster["code_hash"] if roster else "0" * 64
-            if len(access_code) <= 64 and secrets.compare_digest(code_hash(access_code), expected) and roster:
+            if len(access_code) <= 64 and secrets.compare_digest(code_hash(access_code), expected) and roster and not roster["locked"]:
                 info = {"no": student, "ad": roster["first_name"], "soyad": roster["last_name"],
                         "bolum": "", "sinif": "", "question": 1,
                         "timestamp": datetime.now(timezone.utc).isoformat()}

@@ -7,6 +7,7 @@ import os
 import requests
 
 from .sandbox import DEFAULT_RUN_MEMORY, LANGUAGES, OUTPUT_LIMIT, OutputLimitExceeded, Sandbox, SandboxUnavailable
+from .telemetry import request_id
 
 MAX_INPUTS = 50
 BODY_LIMIT = 8 * 1024 * 1024
@@ -54,7 +55,11 @@ class RemoteSandbox(Sandbox):
         try:
             with requests.Session() as session:
                 session.trust_env = False
-                with session.post(self.url, headers={"Authorization": "Bearer " + self.token}, json=payload,
+                headers = {"Authorization": "Bearer " + self.token}
+                trace = request_id.get()
+                if trace:
+                    headers["X-Request-ID"] = trace
+                with session.post(self.url, headers=headers, json=payload,
                                   timeout=(3, 50 + 17 * (len(inputs) + fallback_count)),
                                   allow_redirects=False) as response:
                     if response.status_code == 422:

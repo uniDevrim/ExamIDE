@@ -15,7 +15,7 @@ const exam = {
     exam_id: examId, time: 15, language: 'python', name: 'Synthetic browser regression',
     description: 'Browser smoke fixture', research_opt_in: true, questions: {
         '1': { title: 'Array <values>', description, points: 50, 'run-time-limit': 5, 'memory-limit': 128,
-            'test-cases': [{ input: 'hello\n', expected: 'hello' }] },
+            reference_solution: firstCode, 'test-cases': [{ input: 'hello\n' }] },
         '2': { title: 'Second question', description: 'Echo again.', points: 50,
             'run-time-limit': 5, 'memory-limit': 128,
             'test-cases': [{ input: null, expected: null }, { input: '', expected: '' }] },
@@ -131,6 +131,14 @@ async function main() {
         }
         await student.locator('#acknowledgeExamRules').click();
         await waitForPage(student, () => window.monaco && canEdit() && monacoEditor);
+        await student.locator('#editorFontSize').selectOption('18');
+        await student.locator('#themeToggle').click();
+        const chosenTheme = await student.locator('html').getAttribute('data-theme');
+        await student.locator('#tab-0').focus();
+        await student.keyboard.press('ArrowRight');
+        assert.equal(await student.locator('#tab-1').getAttribute('aria-selected'), 'true');
+        await student.keyboard.press('Home');
+        assert.equal(await student.locator('#tab-0').getAttribute('aria-selected'), 'true');
         await operator.locator('#extraMinutes').fill('1');
         await operator.locator('#extendTimeButton').click();
         await operator.locator('#extensionStatus').getByText('Sınava 1 dakika eklendi.').waitFor();
@@ -157,6 +165,8 @@ async function main() {
         await edit(student, firstCode);
         await student.locator('#draftSaveError').waitFor({ state: 'visible', timeout: 15000 });
         await student.locator('#draftSaveError').waitFor({ state: 'hidden', timeout: 15000 });
+        await student.locator('#draftStatus').getByText(/Son kayıt/).waitFor();
+        assert.match(await student.locator('#tab-0').getAttribute('aria-label'), /Cevaplandı/);
         assert(saveAttempts >= 2);
         const drafts = await student.request.get(base + '/api/client/my_codes?exam_id=' + examId);
         assert.equal((await drafts.json()).q1.code, firstCode);
@@ -170,6 +180,10 @@ async function main() {
         console.log('Failed autosave shown and retried successfully.');
 
         const override = process.env.EXAMIDE_SMOKE_COMPOSE_OVERRIDE;
+        const previewPayload = { exam_id: examId, question_id: 'q1', code: firstCode, already_saved: true };
+        const referencePreview = await student.request.post(base + '/api/client/test', { data: previewPayload });
+        assert(referencePreview.ok(), await referencePreview.text());
+        const referenceBefore = (await referencePreview.json()).results[0].expected;
         if (override) {
             const beforeRestart = (await (await student.request.get(base + '/api/client/exam/status')).json()).remaining_seconds;
             execFileSync('docker', ['compose', '-p', process.env.EXAMIDE_SMOKE_PROJECT || 'examide-repair-smoke',
@@ -190,6 +204,11 @@ async function main() {
         await student.reload();
         await waitForPage(student, code => typeof canEdit === 'function' && canEdit()
             && monacoEditor?.getValue() === code, firstCode);
+        assert.equal(await student.locator('#editorFontSize').inputValue(), '18');
+        assert.equal(await student.locator('html').getAttribute('data-theme'), chosenTheme);
+        const restoredPreview = await student.request.post(base + '/api/client/test', { data: previewPayload });
+        assert(restoredPreview.ok(), await restoredPreview.text());
+        assert.equal((await restoredPreview.json()).results[0].expected, referenceBefore);
         console.log(override ? 'Draft restored after backend restart.' : 'Draft restored after reload.');
 
         const previewStarted = Promise.withResolvers();
@@ -335,6 +354,12 @@ async function main() {
             if (!finalResult) await new Promise(resolve => setTimeout(resolve, 500));
         }
         assert.equal(finalResult?.questions.find(question => question.question_id === 'q1').code, finalCode);
+        await operator.evaluate(() => loadResultSittings());
+        await operator.locator('#resultsAccordion > .accordion-header').click();
+        await operator.locator('#resultsExam').selectOption(examId);
+        const archived = operator.locator('#resultsList tr').filter({ hasText: firstId });
+        await archived.getByRole('button', { name: 'Oynat' }).click();
+        await waitForPage(operator, id => _pbExamId === id && _pbHistoryMode, examId);
         assert.deepEqual(await operator.evaluate(() => window.cspViolations), []);
         assert.deepEqual(await student.evaluate(() => window.cspViolations), []);
         assert.deepEqual(external, []);

@@ -76,6 +76,9 @@ def smoke(base, token, language, research=False):
                   "/vendor/monaco/vs/base/worker/workerMain.js", "/vendor/bootstrap-icons/fonts/bootstrap-icons.woff2"):
         check(student.get(base + asset, timeout=10))
     definition = load_exam(language, exam_id)
+    reference_question = definition["questions"]["1"]
+    reference_question["reference_solution"] = FUNCTION[language]
+    del reference_question["test-cases"][2]["expected"]
     if language == "python":
         definition["questions"]["2"]["run-time-limit"] = 1
     definition["questions"]["3"] = {

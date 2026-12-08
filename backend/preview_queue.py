@@ -29,6 +29,11 @@ class PreviewQueue:
             self.expire()
             return bool(self.pending)
 
+    def metrics(self):
+        with self.lock:
+            self.expire()
+            return {"waiting": len(self.pending), "max_waiting": self.maximum}
+
     def submit(self, owner, operation):
         with self.lock:
             self.expire()

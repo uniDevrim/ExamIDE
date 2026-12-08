@@ -18,14 +18,44 @@ import json
 import logging
 import secrets
 import time
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import wraps
 
 DB_PATH = os.getenv("EXAMIDE_DB_PATH", os.path.join("grader", "timemachine.db"))
 GRADE_CLAIM_SECONDS = 120
 
 _lock = threading.Lock()
+_metrics_lock = threading.Lock()
+_write_counts = Counter()
+_write_latencies = defaultdict(lambda: deque(maxlen=512))
+
+
+def measure_write(operation):
+    @wraps(operation)
+    def wrapped(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            result = operation(*args, **kwargs)
+        except Exception:
+            with _metrics_lock:
+                _write_counts[operation.__name__ + "_errors"] += 1
+            raise
+        with _metrics_lock:
+            _write_counts[operation.__name__] += 1
+            _write_latencies[operation.__name__].append((time.perf_counter() - start) * 1000)
+        return result
+    return wrapped
+
+
+def write_metrics():
+    with _metrics_lock:
+        samples = {name: sorted(values) for name, values in _write_latencies.items()}
+        return {"counts": dict(_write_counts), "p95_ms": {
+            name: round(values[(95 * len(values) - 1) // 100], 2) for name, values in samples.items()
+        }}
 
 
 def _sqlite_sync_mode():
@@ -134,6 +164,25 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS exams (
                     exam_id TEXT PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS research_exports (
+                    exam_id TEXT PRIMARY KEY, cutoff TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS exam_archive (
+                    exam_id TEXT PRIMARY KEY, name TEXT NOT NULL, language TEXT NOT NULL,
+                    started_at TEXT NOT NULL, closed_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS retention_receipts (
+                    exam_id TEXT PRIMARY KEY, applied_at TEXT NOT NULL, counts TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS variant_assignments (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL, questions TEXT NOT NULL,
+                    PRIMARY KEY (exam_id, student_no)
+                );
+                CREATE TABLE IF NOT EXISTS reference_outputs (
+                    exam_id TEXT NOT NULL, input_digest TEXT NOT NULL,
+                    output TEXT NOT NULL, output_digest TEXT NOT NULL,
+                    PRIMARY KEY (exam_id, input_digest)
+                );
                 CREATE TABLE IF NOT EXISTS exam_clock (
                     exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
                     extra_seconds INTEGER NOT NULL DEFAULT 0, closed_at TEXT, closed_elapsed REAL,
@@ -144,6 +193,9 @@ def init_db():
                     first_name TEXT NOT NULL, last_name TEXT NOT NULL, code_hash TEXT NOT NULL,
                     PRIMARY KEY (exam_id, student_no)
                 );
+                CREATE TABLE IF NOT EXISTS student_locks (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL, PRIMARY KEY (exam_id, student_no)
+                );
                 CREATE TABLE IF NOT EXISTS grade_jobs (
                     exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
                     work TEXT NOT NULL, result TEXT,
@@ -151,6 +203,19 @@ def init_db():
                     claimed_at REAL,
                     claim_token TEXT,
                     PRIMARY KEY (exam_id, student_no)
+                );
+                CREATE TABLE IF NOT EXISTS grading_actions (
+                    version INTEGER PRIMARY KEY, exam_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                    activity TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+                    timestamp TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE (exam_id, request_id)
+                );
+                CREATE TABLE IF NOT EXISTS grade_revisions (
+                    version INTEGER NOT NULL, student_no TEXT NOT NULL, work TEXT NOT NULL,
+                    result TEXT NOT NULL, PRIMARY KEY (version, student_no)
+                );
+                CREATE TABLE IF NOT EXISTS grade_overrides (
+                    version INTEGER NOT NULL, student_no TEXT NOT NULL, question_id TEXT NOT NULL,
+                    score REAL NOT NULL, PRIMARY KEY (version, student_no, question_id)
                 );
                 CREATE TABLE IF NOT EXISTS login_sessions (
                     token_hash TEXT PRIMARY KEY, exam_id TEXT NOT NULL, actor TEXT NOT NULL,
@@ -241,6 +306,7 @@ def migrate_exam_scope(conn):
         """)
         conn.execute("DROP TABLE code_snapshots_legacy")
 
+@measure_write
 def save_exam_session(
     exam_id: str,
     state: str,
@@ -265,6 +331,8 @@ def save_exam_session(
         conn = _get_conn()
         with closing(conn), conn:
             if new_exam:
+                if conn.execute("SELECT 1 FROM retention_receipts WHERE exam_id=?", (exam_id,)).fetchone():
+                    raise ValueError("Use a new exam ID for each sitting")
                 count = conn.execute("UPDATE roster SET exam_id = ? WHERE exam_id = ''",
                                      (exam_id,)).rowcount
                 if not count:
@@ -274,6 +342,13 @@ def save_exam_session(
                     conn.execute("INSERT INTO review_settings VALUES (?, ?, ?)", (
                         exam_id, review_thresholds["block_size"], review_thresholds["chars_per_minute"],
                     ))
+            if started_at and language:
+                definition = json.loads(exam_data_json)
+                conn.execute("""
+                    INSERT INTO exam_archive VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(exam_id) DO UPDATE SET closed_at=excluded.closed_at
+                """, (exam_id, str(definition.get("name") or exam_id), language, fmt(started_at),
+                      now_str if state == "ended" and not pending_close else None))
             conn.execute("""
                 INSERT INTO exam_session
                     (id, exam_id, state, language, exam_data_json,
@@ -372,9 +447,78 @@ def stage_roster(rows):
 def roster_student(exam_id, student):
     with _lock, closing(_get_conn()) as conn:
         return conn.execute(
-            "SELECT first_name, last_name, code_hash FROM roster WHERE exam_id = ? AND student_no = ?",
+            """SELECT first_name, last_name, code_hash, locks.student_no IS NOT NULL AS locked
+               FROM roster LEFT JOIN student_locks locks USING (exam_id, student_no)
+               WHERE exam_id = ? AND student_no = ?""",
             (exam_id, student),
         ).fetchone()
+
+
+def change_student_access(exam_id, student, action, new_hash=None):
+    with _lock, closing(_get_conn()) as conn, conn:
+        if action == "unlock":
+            conn.execute("DELETE FROM student_locks WHERE exam_id=? AND student_no=?", (exam_id, student))
+            return
+        if action == "lock":
+            conn.execute("INSERT OR IGNORE INTO student_locks VALUES (?, ?)", (exam_id, student))
+        elif action == "reset_code":
+            conn.execute("UPDATE roster SET code_hash=? WHERE exam_id=? AND student_no=?",
+                         (new_hash, exam_id, student))
+        conn.execute("DELETE FROM login_sessions WHERE exam_id=? AND actor=?", (exam_id, student))
+
+
+def student_progress(exam_id):
+    with _lock, closing(_get_conn()) as conn:
+        return conn.execute("""
+            SELECT r.student_no, r.first_name, r.last_name, s.ip, s.current_q, s.last_seen,
+                   l.student_no IS NOT NULL AS locked, j.student_no IS NOT NULL AS submitted,
+                   COALESCE(p.runs, 0) AS runs, COALESCE(p.tests, 0) AS tests,
+                   COALESCE(p.session_flags, 0) AS session_flags, d.last_save
+            FROM roster r
+            LEFT JOIN students s USING (exam_id, student_no)
+            LEFT JOIN student_locks l USING (exam_id, student_no)
+            LEFT JOIN grade_jobs j USING (exam_id, student_no)
+            LEFT JOIN (
+                SELECT exam_id, student_no, SUM(kind='run') AS runs, SUM(kind='test') AS tests,
+                       SUM(kind IN ('ip_change', 'concurrent_login')) AS session_flags
+                FROM process_log WHERE exam_id=? GROUP BY student_no
+            ) p USING (exam_id, student_no)
+            LEFT JOIN (
+                SELECT exam_id, student_no, MAX(saved_at) AS last_save FROM code_snapshots
+                WHERE exam_id=? GROUP BY student_no
+            ) d USING (exam_id, student_no)
+            WHERE r.exam_id=? ORDER BY r.student_no
+        """, (exam_id, exam_id, exam_id)).fetchall()
+
+
+def variant_assignment(exam_id, student):
+    with _lock, closing(_get_conn()) as conn:
+        row = conn.execute("SELECT questions FROM variant_assignments WHERE exam_id=? AND student_no=?",
+                           (exam_id, student)).fetchone()
+    return json.loads(row["questions"]) if row else None
+
+
+def save_variant_assignment(exam_id, student, questions):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO variant_assignments VALUES (?, ?, ?)",
+                     (exam_id, student, json.dumps(questions, allow_nan=False)))
+        return json.loads(conn.execute(
+            "SELECT questions FROM variant_assignments WHERE exam_id=? AND student_no=?", (exam_id, student),
+        ).fetchone()["questions"])
+
+
+def reference_output(exam_id, input_digest):
+    with _lock, closing(_get_conn()) as conn:
+        return conn.execute("SELECT output, output_digest FROM reference_outputs WHERE exam_id=? AND input_digest=?",
+                            (exam_id, input_digest)).fetchone()
+
+
+def save_reference_output(exam_id, input_digest, output, output_digest):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO reference_outputs VALUES (?, ?, ?, ?)",
+                     (exam_id, input_digest, output, output_digest))
+        return conn.execute("SELECT output, output_digest FROM reference_outputs WHERE exam_id=? AND input_digest=?",
+                            (exam_id, input_digest)).fetchone()
 
 
 # ── students ──────────────────────────────────────────────────────────────────
@@ -445,6 +589,7 @@ def load_all_students(exam_id) -> list[dict]:
 
 # ── code_snapshots ────────────────────────────────────────────────────────────
 
+@measure_write
 def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True, edited_at=None,
                    edit_events=()):
     with _lock, closing(_get_conn()) as conn:
@@ -457,6 +602,7 @@ def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_la
             _write_edit_events(conn, exam_id, student_no, edit_events)
         for row in mirrored:
             append_history(exam_id, student_no, row)
+    return {row["question_id"]: row["timestamp"] for row in mirrored if row["applies_to_draft"]}
 
 
 def _write_snapshots(conn, exam_id, student_no, answers, language, trigger, update_latest, edited_at=None):
@@ -584,12 +730,30 @@ def add_participant(exam_id, student_no):
 
 def set_consent(exam_id, student_no, consent, version):
     with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM research_exports WHERE exam_id=?", (exam_id,)).fetchone():
+            return False
         conn.execute("""
             INSERT INTO participants (exam_id, student_no, consent, consent_version, consent_at)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(exam_id, student_no) DO UPDATE SET
                 consent = excluded.consent, consent_version = excluded.consent_version, consent_at = excluded.consent_at
         """, (exam_id, student_no, consent, version, datetime.now(timezone.utc).isoformat()))
+        return True
+
+
+def record_research_export(exam_id):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO research_exports VALUES (?, ?)",
+                     (exam_id, datetime.now(timezone.utc).isoformat()))
+
+
+def roster_identifiers(exam_id):
+    with _lock, closing(_get_conn()) as conn:
+        return conn.execute("""
+            SELECT roster.student_no, first_name, last_name, ip FROM roster
+            LEFT JOIN students USING (exam_id, student_no) WHERE roster.exam_id=?
+        """, (exam_id,)).fetchall()
 
 
 def participants(exam_id, consenting_only=False):
@@ -608,6 +772,7 @@ def has_consent(exam_id, student_no):
     return bool(row and row["consent"])
 
 
+@measure_write
 def save_submission(exam_id, student_no, work, *, edit_events=()):
     with _lock, closing(_get_conn()) as conn:
         with conn:
@@ -666,6 +831,7 @@ def renew_grade_claim(exam_id, student_no, token):
         """, (time.time(), exam_id, student_no, token)).rowcount == 1
 
 
+@measure_write
 def finish_grade(exam_id, student_no, result, token):
     with _lock, closing(_get_conn()) as conn, conn:
         conn.execute("""
@@ -688,6 +854,26 @@ def results_for(exam_id):
         rows = conn.execute("SELECT student_no, result FROM grade_jobs WHERE exam_id = ? ORDER BY student_no",
                             (exam_id,)).fetchall()
     return {row["student_no"]: json.loads(row["result"]) if row["result"] else None for row in rows}
+
+
+def archived_exams():
+    with _lock, closing(_get_conn()) as conn:
+        rows = conn.execute("""
+            SELECT exams.exam_id, COALESCE(a.name, exams.exam_id) AS name, a.language, a.started_at, a.closed_at
+            FROM exams LEFT JOIN exam_archive a USING (exam_id) ORDER BY a.started_at DESC, exams.exam_id
+        """).fetchall()
+    return [dict(row) for row in rows]
+
+
+def migrate_legacy_results(exam_id, results):
+    with _lock, closing(_get_conn()) as conn, conn:
+        if conn.execute("SELECT 1 FROM retention_receipts WHERE exam_id=?", (exam_id,)).fetchone():
+            return
+        if results:
+            conn.execute("INSERT OR IGNORE INTO exams VALUES (?)", (exam_id,))
+        conn.executemany("""
+            INSERT OR IGNORE INTO grade_jobs (exam_id, student_no, work, result) VALUES (?, ?, '{}', ?)
+        """, ((exam_id, student, json.dumps(result)) for student, result in results.items()))
 
 
 def grading_report(exam_id):
@@ -828,8 +1014,16 @@ def clear_history():
         conn.execute("DELETE FROM edit_events")
         conn.execute("DELETE FROM review_settings")
         conn.execute("DELETE FROM participants")
+        conn.execute("DELETE FROM research_exports")
         conn.execute("DELETE FROM roster")
+        conn.execute("DELETE FROM student_locks")
         conn.execute("DELETE FROM grade_jobs")
+        conn.execute("DELETE FROM grade_overrides")
+        conn.execute("DELETE FROM grade_revisions")
+        conn.execute("DELETE FROM grading_actions")
+        conn.execute("DELETE FROM exam_archive")
+        conn.execute("DELETE FROM variant_assignments")
+        conn.execute("DELETE FROM reference_outputs")
         conn.execute("DELETE FROM code_snapshots")
         conn.execute("DELETE FROM students")
         conn.execute("DELETE FROM exams")

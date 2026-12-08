@@ -4,6 +4,7 @@ let userCode = {};  // { questionId_lang: code }
 const questions = []; // Sorular API'den yüklenecek
 let currentExamId = null;
 let submitted = false;
+let submissionAcknowledgedAt = 0;
 let submittingExamId = null;
 let pendingPreview = null;
 let questionView = 0;
@@ -12,6 +13,8 @@ let restoring = false;
 let writes = Promise.resolve();
 const pendingDrafts = new Map();
 const pendingEdits = new Map();
+const savedDraftTimes = new Map();
+const lastEditTimes = new Map();
 const EDIT_BATCH_LIMIT = 128;
 const EDIT_BUFFER_LIMIT = 512;
 const editStream = crypto.getRandomValues(new Uint32Array(2)).join('-');
@@ -34,10 +37,18 @@ function postJson(path, payload, keepalive = false, preferAsync = false) {
 let examTimeSeconds = 90 * 60; // 90 minutes
 let timerInterval = null;
 let monacoEditor = null;
-// Sistem renk tercihini al, fallback: dark
-const _sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-let currentTheme = _sysDark ? 'dark' : 'light';
-// Hemen uygula (flash önlemek için script sırasında)
+const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+const fontSizes = [12, 14, 16, 18, 20, 24];
+let preferredTheme;
+let editorFontSize = 14;
+try {
+    preferredTheme = localStorage.getItem('examide.theme');
+    const storedSize = Number(localStorage.getItem('examide.fontSize'));
+    if (fontSizes.includes(storedSize)) editorFontSize = storedSize;
+} catch {
+    // The current page setting remains available.
+}
+let currentTheme = ['dark', 'light'].includes(preferredTheme) ? preferredTheme : (systemTheme.matches ? 'dark' : 'light');
 document.documentElement.setAttribute('data-theme', currentTheme);
 
 // Language mapping for Monaco
@@ -61,6 +72,22 @@ document.addEventListener('DOMContentLoaded', () => {
     setupOutputPanel();
     initMonacoEditor();
     document.getElementById('themeToggle').addEventListener('click', toggleTheme);
+    const fontControl = document.getElementById('editorFontSize');
+    fontControl.value = editorFontSize;
+    fontControl.addEventListener('change', () => {
+        editorFontSize = Number(fontControl.value);
+        monacoEditor?.updateOptions({ fontSize: editorFontSize });
+        storePreference('fontSize', editorFontSize);
+    });
+    document.getElementById('questionTabs').addEventListener('keydown', event => {
+        if (!event.target.matches('.question-tab')) return;
+        const targets = { ArrowLeft: Math.max(0, currentQuestion - 1), ArrowRight: Math.min(questions.length - 1, currentQuestion + 1),
+            Home: 0, End: questions.length - 1 };
+        if (!Object.hasOwn(targets, event.key)) return;
+        event.preventDefault();
+        switchToQuestion(targets[event.key]);
+        document.getElementById(`tab-${targets[event.key]}`).focus();
+    });
     document.querySelector('.btn-finish-exam').addEventListener('click', showFinishModal);
     document.getElementById('btnPrev').addEventListener('click', prevQuestion);
     document.getElementById('btnNext').addEventListener('click', nextQuestion);
@@ -105,10 +132,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Sistem tema değişikliğini dinle (kullanıcı OS'tan geçiş yaparsa)
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
-        if (currentTheme !== (e.matches ? 'dark' : 'light')) {
-            toggleTheme();
-        }
+    systemTheme.addEventListener('change', event => {
+        if (!preferredTheme) setTheme(event.matches ? 'dark' : 'light');
     });
 
     // Language selector
@@ -205,7 +230,7 @@ function initMonacoEditor() {
             readOnly: !canEdit(),
             language: monacoLanguageMap[currentLanguage],
             theme: currentTheme === 'dark' ? 'vs-dark' : 'vs',
-            fontSize: 14,
+            fontSize: editorFontSize,
             fontFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
             fontLigatures: true,
             minimap: { enabled: false },
@@ -244,11 +269,13 @@ function initMonacoEditor() {
             latestEdits = [];
             if (event.isFlush || !canEdit()) return;
             const id = questions[currentQuestion].id;
-            const lastEdit = pendingDrafts.get(id)?.edited_at || 0;
+            const lastEdit = lastEditTimes.get(id) || 0;
             const editedAt = Math.max(lastEdit + 0.00001, Date.now() / 1000 + serverClockOffset);
+            lastEditTimes.set(id, editedAt);
             const code = monacoEditor.getValue();
             userCode[id + '_' + currentLanguage] = code;
             pendingDrafts.set(id, { question_id: 'q' + id, code, edited_at: editedAt });
+            updateAnswerIndicators();
             const source = event.isUndoing ? 'undo' : event.isRedoing ? 'redo' : 'input';
             for (const change of event.changes) {
                 const editId = editStream + '-' + (++editSequence);
@@ -289,7 +316,22 @@ function getMonacoTheme() {
 // Theme Toggle
 // ========================================
 function toggleTheme() {
-    currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    preferredTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    storePreference('theme', preferredTheme);
+    setTheme(preferredTheme);
+    showToast(currentTheme === 'dark' ? '🌙 Koyu tema aktif' : '☀️ Açık tema aktif', 'info');
+}
+
+function storePreference(key, value) {
+    try {
+        localStorage.setItem('examide.' + key, value);
+    } catch {
+        // A restricted browser can still use the preference until navigation.
+    }
+}
+
+function setTheme(theme) {
+    currentTheme = theme;
     document.documentElement.setAttribute('data-theme', currentTheme);
 
     // Update icon
@@ -305,7 +347,6 @@ function toggleTheme() {
         monaco.editor.setTheme(getMonacoTheme());
     }
 
-    showToast(currentTheme === 'dark' ? '🌙 Koyu tema aktif' : '☀️ Açık tema aktif', 'info');
 }
 
 // ========================================
@@ -319,6 +360,7 @@ function initializeTabs() {
         const tab = document.createElement('button');
         tab.className = 'question-tab' + (index === 0 ? ' active' : '');
         tab.id = `tab-${index}`;
+        tab.setAttribute('role', 'tab');
         tab.textContent = String(index + 1);
         tab.title = `Soru ${index + 1}: ${q.title}`;
         tab.addEventListener('click', () => switchToQuestion(index));
@@ -326,6 +368,7 @@ function initializeTabs() {
     });
 
     updateProgressDots();
+    updateAnswerIndicators();
 }
 
 function switchToQuestion(index) {
@@ -342,6 +385,7 @@ function switchToQuestion(index) {
     loadQuestion(index);
     updateNavButtons();
     updateProgressDots();
+    updateAnswerIndicators();
 }
 
 // ========================================
@@ -602,7 +646,8 @@ async function testCode(event, stdin = null) {
         if (examId !== currentExamId || !canEdit()) return false;
         const response = await postJson('/api/client/save_code', snapshot);
         if (!response.ok) throw new Error('Kod kaydedilemedi.');
-        if (examId === currentExamId) acknowledgeDrafts([snapshot]);
+        const result = await response.json();
+        if (examId === currentExamId) acknowledgeDrafts([snapshot], [], result.saved_at);
         return true;
     });
     writes = save.catch(() => {});
@@ -801,6 +846,29 @@ function updateProgressDots() {
     document.getElementById('progressText').textContent = `${questions.length} Soru`;
 }
 
+function updateAnswerIndicators() {
+    let answeredCount = 0;
+    questions.forEach((question, index) => {
+        const code = userCode[question.id + '_' + currentLanguage];
+        const answered = Boolean(code?.trim() && code !== question.starterCode[currentLanguage]);
+        const tab = document.getElementById(`tab-${index}`);
+        if (!tab) return;
+        const pending = pendingDrafts.has(question.id);
+        const state = pending ? 'Kayıt bekliyor' : answered ? 'Cevaplandı' : 'Cevaplanmadı';
+        tab.setAttribute('aria-selected', String(index === currentQuestion));
+        tab.tabIndex = index === currentQuestion ? 0 : -1;
+        tab.setAttribute('aria-label', `Soru ${index + 1}, ${state}`);
+        tab.title = `Soru ${index + 1}: ${question.title} · ${state}`;
+        tab.textContent = `${index + 1}${pending ? ' ·' : answered ? ' ✓' : ''}`;
+        if (answered) answeredCount++;
+    });
+    document.getElementById('progressText').textContent = `${answeredCount} / ${questions.length} cevaplandı`;
+    const question = questions[currentQuestion];
+    const lastSave = savedDraftTimes.get(question?.id);
+    document.getElementById('draftStatus').textContent = pendingDrafts.has(question?.id)
+        ? 'Kayıt bekliyor' : lastSave ? 'Son kayıt ' + new Date(lastSave).toLocaleTimeString('tr-TR') : '';
+}
+
 // ========================================
 // Exam Finish
 // ========================================
@@ -844,9 +912,11 @@ async function confirmFinishExam() {
         if (!response.ok) throw new Error(result.error || 'Teslim başarısız.');
         if (examId === currentExamId) {
             submitted = true;
+            submissionAcknowledgedAt = performance.now();
             pendingDrafts.clear();
             pendingEdits.clear();
             persistDrafts();
+            updateAnswerIndicators();
             document.getElementById('draftSaveError').hidden = true;
             document.getElementById('overlayEnded').classList.add('active');
             showToast('Cevaplarınız teslim edildi.', 'success');
@@ -913,6 +983,7 @@ async function doPoll() {
             exam_id: currentExamId, question_id: 'q' + question.id
         }) : '';
         const requestedAt = Date.now() / 1000;
+        const pollStarted = performance.now();
         const endpoint = questions.length ? 'heartbeat' : 'status';
         const res = await fetch('/api/client/exam/' + endpoint + query);
         if (res.status === 401) {
@@ -926,7 +997,7 @@ async function doPoll() {
             serverClockOffset = status.server_time - (requestedAt + Date.now() / 1000) / 2;
         }
         document.getElementById('reconnectBanner').hidden = true;
-        handleExamStatus(status);
+        handleExamStatus(status, pollStarted);
         if (reconnecting && hydrated) flushDrafts();
     } catch {
         document.getElementById('reconnectBanner').hidden = false;
@@ -935,7 +1006,7 @@ async function doPoll() {
     }
 }
 
-function handleExamStatus(status) {
+function handleExamStatus(status, pollStarted = performance.now()) {
     const examData = status.exam || {};
     const nextExamId = examData.exam_id || null;
     if (nextExamId !== currentExamId) {
@@ -943,12 +1014,15 @@ function handleExamStatus(status) {
         hydrated = false;
         restoring = false;
         submitted = false;
+        submissionAcknowledgedAt = 0;
         submittingExamId = null;
         pendingPreview = null;
         writes = Promise.resolve();
         userCode = {};
         pendingDrafts.clear();
         pendingEdits.clear();
+        savedDraftTimes.clear();
+        lastEditTimes.clear();
         warnedMinutes.clear();
         lastExtraSeconds = 0;
         rulesRead = false;
@@ -976,7 +1050,14 @@ function handleExamStatus(status) {
     activeDeadline = status.state === 'running'
         ? status.deadline ?? Date.now() / 1000 + serverClockOffset + status.remaining_seconds
         : null;
-    submitted = submitted || status.submitted;
+    if (status.submitted || pollStarted >= submissionAcknowledgedAt) {
+        const reopened = submitted && !status.submitted && status.state !== 'ended';
+        submitted = Boolean(status.submitted);
+        if (reopened) {
+            hydrated = false;
+            showToast('Tesliminiz yeniden açıldı.', 'info');
+        }
+    }
     if (status.remaining_seconds >= 0) examTimeSeconds = Math.ceil(status.remaining_seconds);
     warnRemaining(previous);
     const recoverable = status.state === 'running' || status.state === 'paused' || status.pending_close;
@@ -990,6 +1071,7 @@ function handleExamStatus(status) {
         pendingDrafts.clear();
         pendingEdits.clear();
         persistDrafts();
+        updateAnswerIndicators();
     } else if (hydrated && status.pending_close) {
         flushDrafts(true);
     }
@@ -1180,13 +1262,18 @@ function persistDrafts() {
     }
 }
 
-function acknowledgeDrafts(answers, edits = []) {
+function acknowledgeDrafts(answers, edits = [], savedAt = {}) {
     for (const answer of answers) {
         const id = answer.question_id.slice(1);
         if (pendingDrafts.get(id)?.edited_at === answer.edited_at) pendingDrafts.delete(id);
+        const savedTime = savedAt[answer.question_id];
+        if (savedTime && (!savedDraftTimes.has(id) || savedTime > savedDraftTimes.get(id))) {
+            savedDraftTimes.set(id, savedTime);
+        }
     }
     for (const edit of edits) pendingEdits.delete(edit.id);
     persistDrafts();
+    updateAnswerIndicators();
 }
 
 function flushDrafts(urgent = false) {
@@ -1202,8 +1289,9 @@ function flushDrafts(urgent = false) {
             const size = new TextEncoder().encode(JSON.stringify(body)).length;
             const response = await postJson('/api/client/save_code', body, urgent && size <= 60 * 1024);
             if (!response.ok) throw new Error('Kaydedilemedi');
+            const result = await response.json();
             if (examId === currentExamId) {
-                acknowledgeDrafts(answers, edits);
+                acknowledgeDrafts(answers, edits, result.saved_at);
                 document.getElementById('draftSaveError').hidden = true;
             }
         } catch {
@@ -1225,6 +1313,8 @@ async function restoreCodesFromTimeMachine() {
         for (const [key, snapshot] of Object.entries(saved)) {
             const id = key.slice(1);
             userCode[id + '_' + (snapshot.lang || currentLanguage)] = snapshot.code;
+            savedDraftTimes.set(id, snapshot.saved_at);
+            if (Number.isFinite(snapshot.edited_at)) lastEditTimes.set(id, snapshot.edited_at);
         }
         try {
             const stored = JSON.parse(localStorage.getItem(draftStorageKey()) || '[]');
@@ -1234,6 +1324,7 @@ async function restoreCodesFromTimeMachine() {
                 if (!questions.some(q => q.id === id) || typeof draft.code !== 'string'
                     || !Number.isFinite(draft.edited_at) || draft.edited_at <= (saved[draft.question_id]?.edited_at || 0)) continue;
                 pendingDrafts.set(id, draft);
+                lastEditTimes.set(id, draft.edited_at);
                 userCode[id + '_' + currentLanguage] = draft.code;
             }
             for (const entry of (stored.edits || []).slice(-EDIT_BUFFER_LIMIT)) {
@@ -1245,6 +1336,7 @@ async function restoreCodesFromTimeMachine() {
         }
         hydrated = true;
         loadCodeForCurrentQuestion();
+        updateAnswerIndicators();
         updateExamControls();
         flushDrafts();
     } catch {

@@ -21,6 +21,7 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+COPY --chmod=755 bin/examide /usr/local/bin/examide
 COPY --from=frontend /vendor ./frontend_client/vendor
 RUN groupadd --gid 10001 examide && useradd --uid 10001 --gid 10001 --no-create-home examide \
     && chown examide:examide /app/grader

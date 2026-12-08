@@ -50,12 +50,18 @@ def generate_python_driver(student_code: str, function_name: str) -> str:
 import json
 import io
 import os
+import traceback
 
 __result_stream = os.fdopen(3, "w", encoding="utf-8", closefd=False)
 __nonce = os.environ["EXAMIDE_NONCE"]
 
 def __error(kind, message):
     return {{"status": "error", "error_type": kind, "message": message}}
+
+def __runtime_error(error):
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename == "solution.py"]
+    location = f"Satır {{frames[-1].lineno}}: " if frames else ""
+    return __error("runtime", f"{{location}}{{type(error).__name__}}: {{error}}")
 
 def __run_driver():
     test_cases = json.load(sys.stdin)
@@ -71,7 +77,7 @@ def __run_driver():
         try:
             exec(compiled, namespace)
         except BaseException as error:
-            load_error = __error("runtime", f"{{type(error).__name__}}: {{error}}")
+            load_error = __runtime_error(error)
     func = namespace.get({function_name!r})
     if load_error is None and not callable(func):
         load_error = __error("runtime", {f"{function_name} fonksiyonu bulunamadı."!r})
@@ -86,7 +92,7 @@ def __run_driver():
                 output = func(*(args if isinstance(args, list) else [args]))
                 row = {{"status": "success", "output": output}}
             except BaseException as error:
-                row = __error("runtime", f"{{type(error).__name__}}: {{error}}")
+                row = __runtime_error(error)
         diagnostics = (module_out.getvalue() if index == 0 else "") + captured.getvalue()
         try:
             encoded = json.dumps(dict(row, index=index, stdout=diagnostics), allow_nan=False)
@@ -168,7 +174,9 @@ def generate_cpp_driver(student_code: str, function_name: str, parameters: List[
 using json = nlohmann::json;
 
 // --- Öğrenci Kodu Başlangıcı ---
+#line 1 "solution.cpp"
 {student_code}
+#line 1 "driver.cpp"
 // --- Öğrenci Kodu Sonu ---
 
 int main() {{
@@ -248,7 +256,9 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 // --- Öğrenci Kodu Başlangıcı ---
+#line 1 "solution.cs"
 {student_code}
+#line default
 // --- Öğrenci Kodu Sonu ---
 
 public class DriverProgram

@@ -1,4 +1,4 @@
-"""Deterministic integer variants for instructor-authored questions."""
+"""Validate and realize deterministic question pools and input generators."""
 
 import hashlib
 import json
@@ -108,13 +108,30 @@ def validate_question_metadata(key, question, language):
 
 def validate_question(key, question, language):
     validate_question_metadata(key, question, language)
+    source = question.get("reference_solution")
+    if "reference_solution" in question and (
+        not isinstance(source, str) or not source.strip() or len(source.encode()) > 64 * 1024
+    ):
+        raise InvalidQuestion(f"Question {key}: invalid reference_solution")
     tests = question.get("test-cases", [])
     if not isinstance(tests, list) or len(tests) > 50 or any(
-        not isinstance(test, dict) or "input" not in test or not ({"expected", "output"} & test.keys())
+        not isinstance(test, dict) or "input" not in test
+        or (not source and not ({"expected", "output"} & test.keys()))
         or ("visible" in test and type(test["visible"]) is not bool)
         for test in tests
     ):
         raise InvalidQuestion(f"Question {key}: invalid test-cases")
+    if type(question.get("shuffle_tests", False)) is not bool:
+        raise InvalidQuestion(f"Question {key}: invalid shuffle_tests")
+    if question.get("scoring", "proportional") not in ("proportional", "all_or_nothing", "manual"):
+        raise InvalidQuestion(f"Question {key}: invalid scoring")
+    if any(type(case.get("weight", 1)) not in (float, int) or not 0 < case.get("weight", 1) <= 10000
+           for case in tests):
+        raise InvalidQuestion(f"Question {key}: invalid weight")
+    if "hidden_case_count" in question:
+        count = question["hidden_case_count"]
+        if type(count) is not int or not 0 <= count <= len(tests) - len(public_cases(tests)):
+            raise InvalidQuestion(f"Question {key}: invalid hidden_case_count")
     try:
         json.dumps(tests, allow_nan=False)
     except (ValueError, TypeError) as exc:
@@ -150,12 +167,34 @@ def duration_seconds(value):
     return seconds
 
 
+def _generated_value(definition, rng):
+    kind = definition.get("type")
+    if kind == "integer" and set(definition) == {"type", "min", "max"}:
+        lower, upper = definition["min"], definition["max"]
+        if type(lower) is type(upper) is int and -1_000_000 <= lower <= upper <= 1_000_000:
+            if rng is not None:
+                lower = upper = rng.randint(lower, upper)
+            return (lower, upper)
+    if kind in ("list", "string"):
+        length = definition.get("length")
+        if type(length) is int and 0 <= length <= 64:
+            if kind == "list" and set(definition) == {"type", "length", "min", "max"}:
+                lower, upper = definition["min"], definition["max"]
+                if type(lower) is type(upper) is int and -1_000_000 <= lower <= upper <= 1_000_000:
+                    return [rng.randint(lower, upper) if rng else lower for _ in range(length)]
+            if kind == "string" and set(definition) == {"type", "length", "alphabet"}:
+                alphabet = definition["alphabet"]
+                if isinstance(alphabet, str) and 1 <= len(alphabet) <= 128 and alphabet.isprintable():
+                    return "".join(rng.choice(alphabet) if rng else alphabet[0] for _ in range(length))
+    return None
+
+
 def _variant_bounds(definitions, base, rng=None):
     if not isinstance(definitions, dict) or len(definitions) > 32:
         raise ValueError("Invalid variant variables")
     values = dict(base)
     for name, definition in definitions.items():
-        if not NAME.fullmatch(name):
+        if not isinstance(name, str) or not NAME.fullmatch(name):
             raise ValueError("Invalid variant variable name")
         if isinstance(definition, list) and len(definition) == 2:
             lower, upper = definition
@@ -164,12 +203,17 @@ def _variant_bounds(definitions, base, rng=None):
                     lower = upper = rng.randint(lower, upper)
                 values[name] = (lower, upper)
                 continue
+        if isinstance(definition, dict) and "type" in definition:
+            value = _generated_value(definition, rng)
+            if value is not None:
+                values[name] = value
+                continue
         if isinstance(definition, dict) and len(definition) == 1:
             operator, operands = next(iter(definition.items()))
             if operator in {"add", "subtract", "multiply"} and isinstance(operands, list) and len(operands) == 2:
                 left, right = (values.get(item) if isinstance(item, str) else
                                (item, item) if type(item) is int else None for item in operands)
-                if left is not None and right is not None:
+                if isinstance(left, tuple) and isinstance(right, tuple):
                     if operator == "add":
                         bounds = (left[0] + right[0], left[1] + right[1])
                     elif operator == "subtract":
@@ -185,8 +229,9 @@ def _variant_bounds(definitions, base, rng=None):
 
 
 def values_for(definitions, rng, base=None):
-    point_bounds = {key: (value, value) for key, value in (base or {}).items()}
-    return {key: lower for key, (lower, _) in _variant_bounds(definitions, point_bounds, rng).items()}
+    point_bounds = {key: (value, value) if type(value) is int else value for key, value in (base or {}).items()}
+    return {key: value[0] if isinstance(value, tuple) else value
+            for key, value in _variant_bounds(definitions, point_bounds, rng).items()}
 
 
 def render(value, variables):
@@ -201,29 +246,63 @@ def render(value, variables):
     return value
 
 
-def questions_for(exam, student, seed):
-    random_seed = hashlib.sha256(json.dumps([seed, student]).encode()).digest()
-    rng = random.Random(random_seed)
-    questions = {}
-    for key, question in exam.get("questions", {}).items():
-        variant = question.get("variables", {})
-        cases = question.get("test-cases", [])
-        if not variant and not any("variables" in case for case in cases):
-            questions[key] = question
-            continue
+def _rng(*parts):
+    return random.Random(hashlib.sha256(json.dumps(parts).encode()).digest())
+
+
+def assigned_keys(exam, student, seed):
+    pools = exam.get("question_pools", [])
+    choices = {}
+    for index, pool in enumerate(pools):
+        chosen = _rng(seed, student, "pool", index).choice(pool)
+        choices.update((key, chosen) for key in pool)
+    return list(dict.fromkeys(choices.get(key, key) for key in exam.get("questions", {})))
+
+
+def realize_question(question, rng):
+    variant = question.get("variables", {})
+    cases = question.get("test-cases", [])
+    if variant or any("variables" in case for case in cases):
         variables = values_for(variant, rng)
         rendered = dict(question)
         for field in ("title", "description", "starter-code", "starter_code"):
             if field in question:
                 value = render(question[field], variables)
                 rendered[field] = str(value) if field in {"title", "description"} else value
-        rendered["test-cases"] = [
+        cases = [
             render({key: value for key, value in case.items() if key != "variables"},
                    values_for(case.get("variables", {}), rng, variables))
             for case in cases
         ]
-        questions[key] = rendered
-    return questions
+        question = {**rendered, "test-cases": cases}
+    return question
+
+
+def questions_for(exam, student, seed):
+    rng = _rng(seed, student)
+    assigned = assigned_keys(exam, student, seed)
+    questions = {}
+    for key, template in exam.get("questions", {}).items():
+        question = realize_question(template, rng)
+        if key in assigned:
+            cases = [{**case, "_case_index": index} for index, case in enumerate(question.get("test-cases", []))]
+            if cases:
+                question = {**question, "test-cases": cases}
+            if question.get("shuffle_tests") or "hidden_case_count" in question:
+                case_rng = _rng(seed, student, "cases", key)
+                explicit = any("visible" in case for case in cases)
+                marked = [{**case, "visible": case.get("visible", False) if explicit else index < 2}
+                          for index, case in enumerate(cases)]
+                hidden = [index for index, case in enumerate(marked) if not case["visible"]]
+                if "hidden_case_count" in question:
+                    selected = set(case_rng.sample(hidden, question["hidden_case_count"]))
+                    marked = [case for index, case in enumerate(marked) if case["visible"] or index in selected]
+                if question.get("shuffle_tests"):
+                    case_rng.shuffle(marked)
+                question = {**question, "test-cases": marked}
+                question.pop("hidden_case_count", None)
+            questions[key] = question
+    return {key: questions[key] for key in assigned}
 
 
 def validate_exam(exam, language):
@@ -249,13 +328,23 @@ def validate_exam(exam, language):
     questions = exam.get("questions")
     if not isinstance(questions, dict) or not 1 <= len(questions) <= 40:
         raise ValueError("Exam must have between 1 and 40 questions")
+    pools = exam.get("question_pools", [])
+    if not isinstance(pools, list) or any(
+        not isinstance(pool, list) or len(pool) < 2 or
+        any(not valid_id(key) or key not in questions for key in pool) for pool in pools
+    ):
+        raise ValueError("Invalid question_pools")
+    members = [key for pool in pools for key in pool]
+    if len(members) != len(set(members)):
+        raise ValueError("Each question can appear only once in question_pools")
+    if pools and any("q" + key in questions for key in questions if isinstance(key, str)):
+        raise ValueError("Pool question IDs would produce ambiguous answer identifiers")
     for key, question in questions.items():
         validate_question(key, question, language)
         try:
             bounds = _variant_bounds(question.get("variables", {}), {})
             for case in question.get("test-cases", []):
                 _variant_bounds(case.get("variables", {}), bounds)
-        except ValueError as exc:
+            validate_question(key, realize_question(question, _rng("validation", key)), language)
+        except (KeyError, ValueError) as exc:
             raise InvalidQuestion(f"Question {key}: {exc}") from exc
-    for key, question in questions_for(exam, "validation", "validation").items():
-        validate_question(key, question, language)

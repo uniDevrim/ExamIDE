@@ -6,7 +6,9 @@ from flask import Blueprint, current_app, jsonify, request, session
 from .. import login_store
 from .. import timemachine as tm
 from ..execution_pool import pool_manager as exam
+from ..reference import resolve_cases
 from ..sandbox import DEFAULT_RUN_MEMORY, LANGUAGES
+from ..telemetry import request_id
 from ..variants import InvalidQuestion, public_cases, question_key, valid_id
 from .auth_routes import session_hash, student_session_valid
 
@@ -75,8 +77,10 @@ def submit_preview(operation):
 def preview_operation(student, execute):
     # Flask request globals are unavailable to the queue worker.
     exam_id, owner = exam.exam_id, session_hash()
+    trace = request_id.get()
 
     def operation():
+        token = request_id.set(trace)
         try:
             with exam.lock:
                 exam.refresh_state()
@@ -87,8 +91,12 @@ def preview_operation(student, execute):
                 if not student and not login_store.login_valid(owner, "", "admin"):
                     return {"error": "Oturum artık geçerli değil.", "code": "session_expired"}, 401
             return execute(), 200
+        except InvalidQuestion:
+            return {"error": "Soru öğretim elemanı tarafından incelenmelidir.", "code": "variant_unavailable"}, 409
         except Exception:
             return {"error": "Çalıştırma hizmetine ulaşılamıyor.", "code": "execution_unavailable"}, 503
+        finally:
+            request_id.reset(token)
 
     return operation
 
@@ -136,6 +144,16 @@ def answer_map(items, questions):
     return answers
 
 
+def preview_edit_time(data, key):
+    stamp = data.get("edited_at")
+    now = datetime.now(timezone.utc).timestamp()
+    if stamp is None:
+        return None
+    if type(stamp) not in (int, float) or not 0 <= stamp <= now + 60:
+        raise ValueError("Invalid edit time")
+    return {"q" + key: min(stamp, now)}
+
+
 def edit_events(items, questions, earliest, latest):
     if not isinstance(items, list):
         return []
@@ -174,7 +192,7 @@ def exam_status():
                 return exam_changed()
             exam.touch_student(student, request.remote_addr)
             if request.args.get("exam_id") == exam.exam_id:
-                key = question_key(request.args.get("question_id"), exam.exam_data.get("questions", {}))
+                key = question_key(request.args.get("question_id"), exam.student_question_keys(student))
                 if key is not None:
                     exam.visit_question(student, key)
             details = request.path.endswith("/status") or request.args.get("exam_id") != exam.exam_id
@@ -192,15 +210,25 @@ def run_code():
         if not permit_edit(student, data) and not session.get("is_admin"):
             return editing_closed()
         language = exam.active_language or data.get("language", "python")
-        questions = exam.exam_data.get("questions", {})
-        question = question_key(data.get("question_id", "q1"), questions)
+        questions = exam.student_question_keys(student) if student else exam.exam_data.get("questions", {})
+        identifier = data.get("question_id")
+        if identifier is None and questions:
+            identifier = "q" + next(iter(questions))
+        question = question_key(identifier, questions)
+        if student and question is None:
+            return client_error("question_not_found", "Soru bulunamadı.", 404)
         profile = questions.get(question, {})
         if (not isinstance(code, str) or not code or len(code.encode()) > CODE_LIMIT
                 or not isinstance(stdin, str) or len(stdin.encode()) > CODE_LIMIT
                 or not isinstance(language, str) or language not in LANGUAGES):
             return client_error("invalid_execution", "Çalıştırma isteği geçersiz.", 400)
-        if student and question is not None and data.get("already_saved") is not True:
-            tm.save_snapshots(exam.exam_id, student, {"q" + question: code}, language, "run")
+        if student:
+            try:
+                edited_at = preview_edit_time(data, question)
+            except ValueError:
+                return client_error("invalid_edit_time", "Düzenleme zamanı geçersiz.", 400)
+            tm.save_snapshots(exam.exam_id, student, {"q" + question: code}, language, "run",
+                              update_latest=data.get("already_saved") is not True, edited_at=edited_at)
         operation = preview_operation(student, lambda: exam.sandbox.run_code(
             code, language, stdin, timeout=profile.get("run-time-limit", 10),
             memory_mib=profile.get("memory-limit", DEFAULT_RUN_MEMORY),
@@ -226,14 +254,19 @@ def test_code():
         except ValueError:
             return invalid_answers()
         language = exam.active_language
-        if student:
-            tm.save_snapshots(exam.exam_id, student, answers, language, "test",
-                              update_latest=data.get("already_saved") is not True)
+        try:
+            edited_at = preview_edit_time(data, key)
+        except ValueError:
+            return client_error("invalid_edit_time", "Düzenleme zamanı geçersiz.", 400)
+        exam_id = exam.exam_id
+        tm.save_snapshots(exam_id, student, answers, language, "test",
+                          update_latest=data.get("already_saved") is not True, edited_at=edited_at)
         question = questions[key]
         cases = question.get("test-cases", [])
 
         def execute():
-            results = exam.sandbox.grade(answers["q" + key], language, question, public_cases(cases))
+            visible = resolve_cases(exam.sandbox, exam_id, key, language, question, public_cases(cases))
+            results = exam.sandbox.grade(answers["q" + key], language, question, visible)
             return {
                 "results": results, "passed_count": sum(result["passed"] for result in results),
                 "visible_count": len(results), "hidden_count": len(cases) - len(results), "total_count": len(cases),
@@ -260,7 +293,7 @@ def save_code():
             return editing_closed()
         items = data.get("answers", [data])
         try:
-            questions = exam.exam_data["questions"]
+            questions = exam.student_question_keys(student)
             answers = answer_map(items, questions)
         except ValueError:
             return invalid_answers()
@@ -276,9 +309,9 @@ def save_code():
             edited_at["q" + question_key(item["question_id"], questions)] = min(stamp, now)
         events = edit_events(data.get("edit_events"), questions, exam.exam_started_at.timestamp() - 2,
                             now + 2 if running else cutoff.timestamp())
-        tm.save_snapshots(exam.exam_id, student, answers, exam.active_language, "autosave", edited_at=edited_at,
-                          edit_events=events)
-        return jsonify(status="saved")
+        saved_at = tm.save_snapshots(exam.exam_id, student, answers, exam.active_language, "autosave",
+                                     edited_at=edited_at, edit_events=events)
+        return jsonify(status="saved", saved_at=saved_at)
 
 
 @client_bp.get("/my_codes")
@@ -288,7 +321,7 @@ def my_codes():
             return exam_changed()
         if request.args.get("exam_id", exam.exam_id) != exam.exam_id:
             return exam_changed(409)
-        return jsonify(tm.load_student_codes(student_id(), exam.exam_id))
+        return jsonify(exam.student_codes(student_id()))
 
 
 @client_bp.post("/submit")
@@ -311,11 +344,12 @@ def submit():
         if exam_id != exam.exam_id or exam.student_state(student) != "running":
             return editing_closed()
         try:
-            answers = answer_map(data.get("questions"), exam.exam_data["questions"])
+            questions = exam.student_question_keys(student)
+            answers = answer_map(data.get("questions"), questions)
         except ValueError:
             return invalid_answers()
         try:
-            events = edit_events(data.get("edit_events"), exam.exam_data["questions"],
+            events = edit_events(data.get("edit_events"), questions,
                                 exam.exam_started_at.timestamp() - 2, datetime.now(timezone.utc).timestamp() + 2)
             queued = exam.queue_submission(student, answers, edit_events=events)
         except sqlite3.Error:
@@ -334,7 +368,10 @@ def process_event():
     with exam.lock:
         if not permit_edit(student, data):
             return editing_closed()
-        key = question_key(data.get("question_id"), exam.exam_data["questions"])
+        identifier = data.get("question_id")
+        key = question_key(identifier, exam.student_question_keys(student))
+        if identifier is not None and key is None:
+            return client_error("question_not_found", "Soru bulunamadı.", 404)
         tm.record_event(exam.exam_id, student, "q" + key if key else None, kind)
     return "", 204
 
@@ -361,5 +398,6 @@ def research_consent():
                 or not exam.get_exam_status(student, details=False)["research_opt_in"]
                 or data.get("exam_id") != exam.exam_id or type(data.get("consent")) is not bool):
             return client_error("consent_unavailable", "Araştırma tercih formu geçersiz veya kullanılamıyor.", 400)
-        tm.set_consent(exam.exam_id, student, data["consent"], exam.exam_data.get("consent_version", "1"))
+        if not tm.set_consent(exam.exam_id, student, data["consent"], exam.exam_data.get("consent_version", "1")):
+            return client_error("consent_cutoff", "Araştırma verisinin dışa aktarım süresi doldu.", 409)
     return "", 204

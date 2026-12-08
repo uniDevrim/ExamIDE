@@ -9,6 +9,7 @@ from .execution_pool import pool_manager
 from .routes.admin_routes import admin_bp
 from .routes.auth_routes import admin_session_valid, auth_bp, student_session_valid
 from .routes.client_routes import client_bp
+from .telemetry import install as install_telemetry
 
 CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; worker-src 'self' blob:; "
                            "style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; "
@@ -21,6 +22,7 @@ def create_app(*, start_workers=True):
     https_only = os.getenv("EXAMIDE_LAB_HTTPS") == "1"
     if os.getenv("EXAMIDE_TRUST_PROXY") == "1":
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+    install_telemetry(app, trust_proxy=os.getenv("EXAMIDE_TRUST_PROXY") == "1")
 
     secret = os.getenv("SECRET_KEY", "")
     admin_code = os.getenv("EXAMIDE_ADMIN_TOKEN", "")

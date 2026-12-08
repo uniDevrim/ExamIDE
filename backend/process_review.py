@@ -4,7 +4,9 @@ import csv
 import hashlib
 import hmac
 import io
+import ipaddress
 import os
+import re
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -96,7 +98,7 @@ def review_flags(records, edits=(), thresholds=None):
             if prior is None:
                 continue
             old, old_time = prior
-            if question in last_edit and last_edit[question] > old_time:
+            if question in last_edit and last_edit[question] >= old_time:
                 continue
             characters = snapshot_insertions(old, code)
             evidence = "snapshot"
@@ -140,12 +142,41 @@ def csv_bytes(rows):
     return stream.getvalue().encode("utf-8")
 
 
-def progsnap_export(exam_id, secret):
+def identifier_redactor(roster):
+    values = {row[key] for row in roster for key in ("student_no", "first_name", "last_name", "ip")
+              if row[key]}
+    identities = re.compile(r"(?<!\w)(?:" + "|".join(
+        re.escape(value) for value in sorted(values, key=lambda value: (-len(value), value))
+    ) + r")(?!\w)", re.IGNORECASE) if values else None
+    addresses = re.compile(r"(?<![\w.:])(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]+)(?![\w:])")
+
+    def redact_address(match):
+        word = match[0]
+        try:
+            ipaddress.ip_address(word.rstrip("."))
+        except ValueError:
+            return word
+        return "[redacted]" + ("." if word.endswith(".") else "")
+
+    def redact(text):
+        if text is None:
+            return None
+        text = addresses.sub(redact_address, text)
+        return identities.sub("[redacted]", text) if identities else text
+
+    return redact
+
+
+def progsnap_export(exam_id, secret, *, sequential=False):
     output = io.BytesIO()
+    redact = identifier_redactor(tm.roster_identifiers(exam_id))
+    consenting = tm.participants(exam_id, consenting_only=True)
+    subjects = sorted((pseudonym(secret, exam_id, student), student) for student in consenting)
     metadata = [
         ("Property", "Value"), ("Version", "8"), ("IsEventOrderingConsistent", "true"),
         ("EventOrderScope", "Restricted"), ("EventOrderScopeColumns", "SubjectID"),
         ("CodeStateRepresentation", "Directory"),
+        ("X-IdentityRedaction", "Known roster identifiers and address literals are redacted in source files."),
         ("X-EventTypes", "X-RunRequest and X-TestRequest are pre-execution snapshots. "
          "X-SubmissionSnapshot is a submission snapshot. X-focus_lost and X-focus_returned "
          "are browser focus transitions. X-copy, X-cut and X-paste are clipboard attempts."),
@@ -157,16 +188,19 @@ def progsnap_export(exam_id, secret):
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         state_ids = {"empty"}
         archive.writestr("CodeStates/empty/", "")
-        for student in tm.participants(exam_id, consenting_only=True):
-            subject = pseudonym(secret, exam_id, student)
+        for index, (hashed, student) in enumerate(subjects, 1):
+            subject = f"OGR_{index:02d}" if sequential else hashed
             current_files = {}
             state_id = "empty"
             for sequence, record in enumerate(tm.process_history(exam_id, student), start=1):
                 event_id = str(len(rows))
-                code = record.get("code")
+                code = redact(record.get("code"))
                 kind = record.get("kind", "autosave")
                 event_type = snapshot_events.get(kind, "File.Edit")
                 question_id = record.get("question_id")
+                if question_id and (redact(question_id) != question_id
+                                    or redact(question_id.removeprefix("q")) != question_id.removeprefix("q")):
+                    question_id = "ID_" + hmac.new(secret.encode(), question_id.encode(), hashlib.sha256).hexdigest()
                 resource_id = None
                 section = None
                 if code is None:

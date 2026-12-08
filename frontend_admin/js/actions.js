@@ -1,5 +1,6 @@
 const dashboardActions = {
     toggleTheme, startExam, pauseExam, resumeExam, confirmEndExam, generateExamJson, addQuestionCard,
+    downloadBuilderJson, checkBuilderReferences,
     removeFile: () => removeFile(),
     _pbSetLiveMode, _pbSetHistoryMode, togglePlayback, tmRefreshStats, tmConfirmReset,
     tmCloseNewExamModal, tmConfirmNewExam, tmResumeExam, tmAskNewExam, closeResultModal,
@@ -8,6 +9,7 @@ const dashboardActions = {
     closeConfirmModal, endExam, downloadResearchExport, loadResults,
     openResults: () => {
         toggleAccordion('resultsAccordion');
+        loadResultSittings();
         loadResults();
     },
     toggleAccordion: element => toggleAccordion(element.dataset.value),
@@ -16,6 +18,7 @@ const dashboardActions = {
     addParameter: element => addParameter(Number(element.dataset.value)),
     addTestCase: element => addTestCase(Number(element.dataset.value)),
     viewResultDetail: element => viewResultDetail(Number(element.dataset.value)),
+    playResult: element => playResult(Number(element.dataset.value)),
     removeParameter: element => element.closest('.param-row').remove(),
     removeTestCase: element => element.parentElement.parentElement.remove(),
 };

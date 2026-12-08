@@ -1,8 +1,35 @@
         /* ─────────────────────────────────────
            Fetch Students
         ───────────────────────────────────── */
-        const ONLINE_THRESHOLD_MS = 15000; // 15 saniye içinde görüldüyse "çevrimiçi"
         let studentListRequest = 0;
+
+        const studentActionForm = document.getElementById('studentActionForm');
+        studentActionForm.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (!globalExamId) return;
+            const data = new FormData(studentActionForm);
+            const activity = data.get('activity');
+            const student = data.get('student').trim();
+            const button = studentActionForm.querySelector('button');
+            const status = document.getElementById('studentActionStatus');
+            button.disabled = true;
+            try {
+                const url = `/api/admin/exam/${encodeURIComponent(globalExamId)}/student/${encodeURIComponent(student)}/${activity}`;
+                const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reason: data.get('reason') }) });
+                if (response.status === 204) status.textContent = 'Öğrenci işlemi tamamlandı.';
+                else {
+                    const result = await response.json();
+                    if (!response.ok) throw new Error(result.error);
+                    status.textContent = `${student} için yeni erişim kodu: ${result.access_code}`;
+                }
+                fetchStudents();
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                button.disabled = false;
+            }
+        });
 
         async function fetchStudents() {
             const request = ++studentListRequest;
@@ -31,18 +58,17 @@
 
                 let totalQ = 0;
                 let onlineCount = 0;
-                const now = Date.now();
 
                 entries.forEach(([key, info]) => {
                     const displayIp = info.ip || key;
                     totalQ += Number(info.current_question) || 0;
 
                     // Çevrimiçi / çevrimdışı kontrolü
-                    const isOnline = _isStudentOnline(info.last_seen, now);
+                    const isOnline = info.online && !info.locked;
                     if (isOnline) onlineCount++;
 
                     const dotColor = isOnline ? '#22c55e' : '#ef4444';
-                    const statusText = isOnline ? 'Çevrimiçi' : 'Çevrimdışı';
+                    const statusText = info.locked ? 'Kilitli' : isOnline ? 'Çevrimiçi' : 'Çevrimdışı';
                     const statusBg = isOnline ? 'rgba(34,197,94,0.12)' : 'rgba(239,68,68,0.12)';
                     const statusBorder = isOnline ? 'rgba(34,197,94,0.3)' : 'rgba(239,68,68,0.3)';
 
@@ -59,6 +85,10 @@
                                 </span>
                             </td>
                             <td class="last-seen"></td>
+                            <td class="submission-status"></td>
+                            <td class="attempt-counts"></td>
+                            <td class="session-flags"></td>
+                            <td class="last-save-age"></td>
                             <td>
                                 <button class="btn btn-sm btn-outline-primary" style="padding: 2px 10px; font-size: 0.75rem;"><i class="bi bi-eye"></i> İzle</button>
                             </td>
@@ -68,6 +98,10 @@
                     row.querySelector('.ip-code').textContent = displayIp;
                     row.querySelector('.student-question').textContent = 'Soru ' + (info.current_question ?? '—');
                     row.querySelector('.last-seen').textContent = formatLastSeen(info.last_seen);
+                    row.querySelector('.submission-status').textContent = info.submitted ? 'Teslim edildi' : 'Açık';
+                    row.querySelector('.attempt-counts').textContent = `${info.runs} / ${info.tests}`;
+                    row.querySelector('.session-flags').textContent = info.session_flags;
+                    row.querySelector('.last-save-age').textContent = info.last_save_age === null ? '—' : `${info.last_save_age} sn`;
                     row.querySelector('button').addEventListener('click', () => loadPlayback(info.student_id, info.full_name));
                     listBody.append(row);
                 });
@@ -81,13 +115,6 @@
             } catch (err) {
                 console.error('Veri çekme hatası:', err);
             }
-        }
-
-        function _isStudentOnline(isoString, nowMs) {
-            if (!isoString) return false;
-            const dt = new Date(isoString);
-            if (Number.isNaN(dt.getTime())) return false;
-            return (nowMs - dt.getTime()) < ONLINE_THRESHOLD_MS;
         }
 
         function formatLastSeen(isoString) {

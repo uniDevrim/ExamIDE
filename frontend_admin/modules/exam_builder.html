@@ -15,6 +15,19 @@
         </div>
     </div>
 
+    <details class="accordion-panel" open>
+        <summary>Gelişmiş sınav JSON'u</summary>
+        <div class="p-3">
+            <label for="builderJsonFile" class="form-label">Mevcut sınav dosyasını aç</label>
+            <input id="builderJsonFile" type="file" class="form-control mb-2" accept=".json,application/json">
+            <label for="builderJson" class="form-label">Soru kimlikleri, havuzlar, değişkenler ve referans çözümler</label>
+            <textarea id="builderJson" rows="12" class="form-control font-monospace mb-2" spellcheck="false"></textarea>
+            <button class="btn btn-outline-primary" data-click="downloadBuilderJson">Düzenlenen JSON'u indir</button>
+            <button class="btn btn-outline-primary" data-click="checkBuilderReferences">Referans çözümleri dene</button>
+            <p id="builderReferenceStatus" role="status" class="mt-2"></p>
+        </div>
+    </details>
+
     <!-- Exam General Info -->
     <div class="accordion-panel open" id="panelGeneralInfo">
         <div class="accordion-header" style="cursor: pointer;" data-click="toggleAccordion" data-value="panelGeneralInfo">

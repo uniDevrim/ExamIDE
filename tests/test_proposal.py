@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -24,6 +24,7 @@ from backend.grader_transport import RemoteSandbox
 from backend.process_review import pseudonym, review_flags
 from backend.preview_queue import PreviewQueue
 from backend.recover_drafts import recover
+from backend.retention import purge
 from backend.sandbox import OutputLimitExceeded, Sandbox, SandboxUnavailable, compare_output, container_config, parse_results
 from backend.similarity import compare_lines, fingerprints, normalize
 from backend.variants import questions_for
@@ -242,6 +243,246 @@ class ExamFlow(unittest.TestCase):
             self.assertFalse(any(call.kwargs.get("allow_nan") is False
                                  for call in variant_json.dumps.call_args_list))
 
+    def test_pool_assignment_and_reference_output_survive_restart_and_do_not_leak(self):
+        definition = {
+            "exam_id": "pooled", "time": 30, "language": "python", "shuffle_questions": True,
+            "question_pools": [["a", "b"]],
+            "questions": {key: {
+                "points": 100, "reference_solution": "INSTRUCTOR_SOURCE", "shuffle_tests": True,
+                "hidden_case_count": 1,
+                "test-cases": [
+                    {"input": ["${word}", "${values}", "${amount}"], "visible": True,
+                     "variables": {"word": {"type": "string", "length": 4, "alphabet": "abc"},
+                                   "values": {"type": "list", "min": 2, "max": 5, "length": 3},
+                                   "amount": {"type": "integer", "min": 1, "max": 9}}},
+                    {"input": "private 1", "visible": False},
+                    {"input": "private 2", "visible": False},
+                ],
+            } for key in ("a", "b")},
+        }
+        students = ["12345", "67890"]
+        roster = "\n".join(f"{student},Synthetic,Learner" for student in students)
+        imported = self.admin.post("/api/admin/roster", headers=self.csrf, data={
+            "roster": (io.BytesIO(("student_no,first_name,last_name\n" + roster).encode()), "roster.csv"),
+        })
+        codes = {row["student_no"]: row["access_code"]
+                 for row in csv.DictReader(io.StringIO(imported.get_data(as_text=True)))}
+        clients = [self.student, self.app.test_client()]
+
+        def outputs(source, _language, _question, cases, **_options):
+            self.assertEqual(source, "INSTRUCTOR_SOURCE")
+            self.assertTrue(all(list(case) == ["input"] for case in cases))
+            return [{"status": "success", "actual": case["input"]} for case in cases]
+
+        def grade(code, _language, _question, cases, **_options):
+            self.assertEqual(code, "student answer")
+            return [{"passed": case["input"] == case["expected"], "expected": case["expected"]} for case in cases]
+
+        def verify_sitting(exam_id, access):
+            definition["exam_id"] = exam_id
+            self.assertEqual(self.admin_post("start_exam", {"exam_data": definition}).status_code, 200)
+            for student, client in zip(students, clients):
+                self.assertEqual(client.post("/login", data={
+                    "ogrenci_no": student, "access_code": access[student],
+                }).status_code, 302)
+            for student, client in zip(students, clients):
+                status = client.get("/api/client/exam/status").json
+                key, = status["question_order"]
+                excluded = "qb" if key == "a" else "qa"
+                visible, = status["questions"][key]["test-cases"]
+                word, integers, amount = visible["input"]
+                self.assertEqual((len(word), len(integers)), (4, 3))
+                self.assertIn(amount, range(1, 10))
+                self.assertNotIn("INSTRUCTOR_SOURCE", json.dumps(status))
+                self.assertNotIn("private ", json.dumps(status))
+                self.assertEqual(status["questions"][key]["total_tests"], 2)
+                payload = {"exam_id": exam_id, "question_id": "q" + key, "code": "student answer"}
+                blocked = {**payload, "question_id": excluded}
+                for path in ("test", "run"):
+                    self.assertEqual(client.post("/api/client/" + path, json=blocked).json["code"],
+                                     "question_not_found")
+                self.assertEqual(client.post("/api/client/save_code", json=blocked).status_code, 400)
+                self.assertEqual(client.post("/api/client/submit", json={"questions": [blocked]}).status_code, 400)
+                before = client.post("/api/client/test", json=payload).json
+                self.assertEqual(before["results"][0]["expected"], visible["input"])
+                assignment = tm.variant_assignment(exam_id, student)
+                pool_manager.restore()
+                self.assertEqual(client.get("/api/client/exam/status").json["questions"], status["questions"])
+                self.assertEqual(client.post("/api/client/test", json=payload).json, before)
+                self.assertEqual(client.post("/api/client/submit", json={"questions": [payload]}).status_code, 202)
+                self.assertEqual(tm.variant_assignment(exam_id, student), assignment)
+                job_exam, owner, work, token = tm.next_grade()
+                self.assertEqual((job_exam, owner), (exam_id, student))
+                result = pool_manager.grade_submission(owner, work)
+                self.assertEqual(result["score"], 100)
+                tm.finish_grade(job_exam, owner, result, token)
+                self.assertEqual(tm.grade_result(exam_id, student), result)
+            self.assertEqual(self.admin_post("end_exam").status_code, 200)
+
+        with patch.object(pool_manager.sandbox, "case_outputs", side_effect=outputs), \
+                patch.object(pool_manager.sandbox, "grade", side_effect=grade):
+            verify_sitting("pooled", codes)
+            imported = self.admin.post("/api/admin/roster", headers=self.csrf, data={
+                "roster": (io.BytesIO(("student_no,first_name,last_name\n" + roster).encode()), "roster.csv"),
+            })
+            newer_codes = {row["student_no"]: row["access_code"]
+                           for row in csv.DictReader(io.StringIO(imported.get_data(as_text=True)))}
+            verify_sitting("pooled_next", newer_codes)
+
+    def test_reference_failure_remains_ungraded_and_invalid_pool_is_rejected(self):
+        definition = deepcopy(EXAM)
+        definition["language"] = "python"
+        definition["question_pools"] = [["1", "1"]]
+        definition["questions"]["2"].update(reference_solution="REFERENCE", **{
+            "test-cases": [{"input": "known", "visible": True}, {"input": "failure", "visible": False}],
+        })
+        data = {"exam_data": definition}
+        self.assertEqual(self.admin_post("start_exam", data).status_code, 400)
+        del definition["question_pools"]
+        definition["questions"]["2"]["variables"] = {"oversized": {"type": "string", "length": 65, "alphabet": "x"}}
+        self.assertEqual(self.admin_post("start_exam", data).status_code, 400)
+        del definition["questions"]["2"]["variables"]
+        with patch.object(pool_manager.sandbox, "case_outputs", return_value=[{
+            "status": "error", "error_type": "compilation", "error_message": "PRIVATE DIAGNOSTIC",
+        }]):
+            failed = self.admin_post("start_exam", data)
+            self.assertEqual(failed.status_code, 400)
+            self.assertNotIn("PRIVATE DIAGNOSTIC", failed.get_data(as_text=True))
+        with patch.object(pool_manager.sandbox, "case_outputs", return_value=[{"status": "success", "actual": "known"}]):
+            self.assertEqual(self.admin_post("start_exam", data).status_code, 200)
+        work = pool_manager.grade_work("12345", {"q2": "keep this work"})
+        with patch.object(pool_manager.sandbox, "case_outputs", return_value=[
+            {"status": "error", "error_type": "timeout"},
+        ]):
+            result = pool_manager.grade_submission("12345", work)
+        self.assertEqual(result["grading"], "needs_review")
+        self.assertNotIn("score", result)
+        self.assertIn("timeout", result["grading_error"])
+
+    def test_regrade_after_override_preserves_original_and_exports_effective_score(self):
+        self.start()
+        path = f"exam/{EXAM['exam_id']}"
+        self.assertEqual(self.student.post("/api/client/submit", json={
+            "questions": [{"question_id": "q1", "code": "answer"}],
+        }).status_code, 202)
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+
+        def finish(expected):
+            exam_id, student, work, token = tm.next_grade()
+            with patch.object(pool_manager.sandbox, "grade", side_effect=
+                lambda _code, _lang, _question, cases, **_: [
+                    {"passed": case["expected"] == expected} for case in cases
+                ],
+            ):
+                result = pool_manager.grade_submission(student, work)
+            tm.finish_grade(exam_id, student, result, token)
+            return result
+
+        original = finish("PRIVATE_EXPECTED_529")
+        self.assertEqual(original["score"], 13.3333)
+        override = {"activity": "override", "question_id": "q1", "student_no": "12345",
+                    "score": 32, "request_id": "override_01", "reason": "Manual review"}
+        action = f"{path}/grade_adjustment"
+        self.assertEqual(self.admin_post(action, override).status_code, 200)
+        correction = {"activity": "regrade", "question_id": "1", "case_index": 2,
+                      "correction": {"expected": "corrected"}, "request_id": "correct_01", "reason": "Correct expectation"}
+        version = self.admin_post(action, correction).json["version"]
+        self.assertEqual(self.admin_post(action, correction).json["version"], version)
+        self.assertEqual(finish("none")["score"], 0)
+        self.assertIsNone(tm.next_grade())
+        self.assertEqual(self.admin.get(f"/api/admin/{path}/grade_history/12345/{version}").json, original)
+        effective = self.admin.get(f"/api/admin/{path}/results").json[0]
+        self.assertEqual(effective["score"], 32)
+        self.assertEqual([item["activity"] for item in effective["adjustments"]], ["override", "regrade"])
+        csv_response = self.admin.get(f"/api/admin/{path}/grades.csv")
+        self.assertEqual(next(csv.DictReader(io.StringIO(csv_response.data.decode("utf-8-sig"))))["total"], "32.0")
+        excel = self.admin.get(f"/api/admin/{path}/grades.xlsx")
+        with ZipFile(io.BytesIO(excel.data)) as archive:
+            sheet = archive.read("xl/worksheets/sheet1.xml")
+            self.assertIn(b"<v>32.0</v>", sheet)
+            self.assertIn(b"Correct expectation", sheet)
+
+    def test_student_actions_revoke_old_code_and_reopen_preserved_draft(self):
+        self.start()
+        path = f"exam/{EXAM['exam_id']}/student/12345"
+        self.assertEqual(self.save({"q1": "answer before force"}).status_code, 200)
+        self.assertEqual(self.admin_post(f"{path}/lock").status_code, 204)
+        self.assertEqual(self.login().status_code, 401)
+        self.assertEqual(self.admin_post(f"{path}/unlock").status_code, 204)
+        reset = self.admin_post(f"{path}/reset_code").json["access_code"]
+        self.assertEqual(self.login().status_code, 401)
+        self.assertEqual(self.login(reset).status_code, 302)
+        self.assertEqual(self.admin_post(f"{path}/force_submit").status_code, 204)
+        self.assertEqual(tm.next_grade()[2]["answers"]["q1"], "answer before force")
+        status = self.admin.get("/api/admin/students").json["12345"]
+        self.assertTrue(status["online"] and status["submitted"])
+        self.assertEqual(self.admin_post(f"{path}/reopen", {"reason": "Review time"}).status_code, 204)
+        self.assertEqual(self.student.get("/api/client/my_codes").json["q1"]["code"], "answer before force")
+        self.assertEqual(self.save({"q1": "new answer"}).status_code, 200)
+        self.assertEqual(self.student.post("/api/client/submit", json={"questions": []}).status_code, 202)
+        self.assertEqual(tm.next_grade()[2]["answers"], {"q1": "new answer"})
+
+    def test_retention_scrubs_only_the_eligible_sitting_and_its_backup_records(self):
+        self.start()
+        old = EXAM["exam_id"]
+        self.assertEqual(self.save({"q1": "erase me"}).status_code, 200)
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        exam_id, student, work, token = tm.next_grade()
+        tm.finish_grade(exam_id, student, {"student_id": student, "score": 30}, token)
+        next_exam = {**EXAM, "exam_id": "preserve"}
+        other_code = self.stage_roster()
+        self.assertEqual(self.admin_post("start_exam", {"exam_data": next_exam, "language": "python"}).status_code, 200)
+        self.assertEqual(self.login(other_code).status_code, 302)
+        self.assertEqual(self.student.post("/api/client/save_code", json={
+            "answers": [{"question_id": "q1", "code": "retain me"}],
+        }).status_code, 200)
+        with closing(tm._get_conn()) as conn, conn:
+            conn.execute("UPDATE exam_archive SET closed_at=? WHERE exam_id=?",
+                         ("2024-01-01T00:00:00+00:00", old))
+        directory = self.database.parent / "backups"
+        tm.backup_database(directory)
+        before = purge(old, date(2024, 1, 31), backup_dir=directory)
+        self.assertTrue(before["eligible"] and before["records"]["code_snapshots"])
+        self.assertEqual(tm.load_student_codes(student, old)["q1"]["code"], "erase me")
+        applied = purge(old, date(2024, 1, 31), backup_dir=directory, keep_grades=True, apply=True)
+        self.assertEqual(applied["retained_grades"], 1)
+        self.assertEqual(tm.grade_result(old, student)["score"], 30)
+        self.assertEqual(tm.load_student_codes(student, old), {})
+        self.assertEqual(tm.load_student_codes(student, "preserve")["q1"]["code"], "retain me")
+        self.assertEqual(tm.load_exam_session()["exam_id"], "preserve")
+        with closing(sqlite3.connect(next(directory.glob("*.db")))) as conn:
+            self.assertEqual(conn.execute("SELECT exam_id, code FROM code_snapshots").fetchall(),
+                             [("preserve", "retain me")])
+        self.assertEqual(purge(old, date(2024, 1, 31), apply=True), applied)
+
+    def test_research_export_redacts_source_and_freezes_consent_only_at_export(self):
+        self.start()
+        exam_id = EXAM["exam_id"]
+        consent = {"exam_id": exam_id, "consent": True}
+        self.assertEqual(self.student.post("/api/client/research_consent", json=consent).status_code, 204)
+        self.assertEqual(self.student.post("/api/client/research_consent", json={**consent, "consent": False}).status_code, 204)
+        self.assertEqual(self.save({"q1": "# 12345 Synthetic Student 192.0.2.45 2001:db8::93"}).status_code, 200)
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        url = f"/api/admin/exam/{exam_id}/progsnap2?subject_ids=sequential"
+        self.assertEqual(self.admin.get(url).status_code, 404)
+        self.assertEqual(self.student.post("/api/client/research_consent", json=consent).status_code, 204)
+        with ZipFile(io.BytesIO(self.admin.get(url).data)) as archive:
+            rows = list(csv.DictReader(io.StringIO(archive.read("MainTable.csv").decode())))
+            self.assertEqual({row["SubjectID"] for row in rows}, {"OGR_01"})
+            source = b"".join(archive.read(name) for name in archive.namelist() if name.endswith(".py"))
+            self.assertIn(b"[redacted]", source)
+            for identity in (b"12345", b"Synthetic", b"Student", b"192.0.2.45", b"2001:db8::93"):
+                self.assertNotIn(identity, source)
+        cutoff = self.student.post("/api/client/research_consent", json={**consent, "consent": False})
+        self.assertEqual(cutoff.json["code"], "consent_cutoff")
+        self.assertTrue(tm.has_consent(exam_id, "12345"))
+
+    def test_startup_rejects_a_corrupt_disposable_database(self):
+        broken = self.database.with_name("broken.db")
+        broken.write_bytes(b"not an SQLite database" * 50)
+        with patch.object(tm, "DB_PATH", str(broken)), self.assertRaisesRegex(RuntimeError, "integrity check failed"):
+            tm.init_db()
+
     def test_cpp_import_rejects_bad_declarations_but_accepts_template_commas(self):
         for malformed in ("int, string", "std::vector<>", "std::vector<int,>", "int?", "int[2]"):
             with self.subTest(malformed=malformed):
@@ -353,9 +594,11 @@ class ExamFlow(unittest.TestCase):
 
     def test_public_preview_and_idempotent_private_grading(self):
         self.start()
-        grade = self.enterContext(patch.object(pool_manager.sandbox, "grade", return_value=[
-            {"passed": True, "expected": "PRIVATE_EXPECTED_529"},
-        ]))
+        grade = self.enterContext(patch.object(pool_manager.sandbox, "grade", side_effect=
+            lambda _code, _language, _question, cases, **_: [
+                {"passed": True, "expected": case["expected"]} for case in cases
+            ],
+        ))
         response = self.student.post("/api/client/test", json={"code": "pass", "question_id": "q1"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(grade.call_args.args[3]), 2)
@@ -650,7 +893,8 @@ class ExamFlow(unittest.TestCase):
         self.assertTrue(visible[0]["visible"])
         with patch.object(pool_manager.sandbox, "grade", return_value=[]) as grade:
             self.student.post("/api/client/test", json={"question_id": "q1", "code": "answer"})
-            self.assertEqual(grade.call_args.args[3], visible)
+        self.assertEqual([{key: value for key, value in case.items() if key != "_case_index"}
+                          for case in grade.call_args.args[3]], visible)
 
     def test_backup_captures_wal_draft_and_rotates_verified_copies(self):
         self.start()

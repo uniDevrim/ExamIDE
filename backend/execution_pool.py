@@ -16,6 +16,7 @@ from .driver_generator import generate_starter_code
 from .grader_transport import configured_sandbox
 from .preview_queue import PreviewQueue
 from .process_review import default_thresholds
+from .reference import needs_reference, resolve_cases
 from .sandbox import DEFAULT_RUN_MEMORY
 from .variants import (InvalidQuestion, duration_seconds, public_cases, questions_for, validate_exam,
                        validate_question, validate_question_metadata)
@@ -151,10 +152,6 @@ class ExamManager:
                 tm.add_participant(self.exam_id, student_id)
                 current["participant_in"] = self.exam_id
 
-    def get_all_students(self):
-        with self.lock:
-            return {student: data.copy() for student, data in self.students.items()}
-
     def visit_question(self, student, question):
         with self.lock:
             data = self.students.get(student)
@@ -165,6 +162,7 @@ class ExamManager:
     def start_exam(self, exam, language):
         exam = {**exam, "language": language, "exam_id": exam.get("exam_id", "exam_001")}
         validate_exam(exam, language)
+        self.check_references(exam, language)
         exam["_variant_seed"] = secrets.token_hex(32)
         with self.lock:
             self.refresh_state()
@@ -196,6 +194,21 @@ class ExamManager:
             self.students.clear()
             self.question_cache.clear()
             self.status_question_cache.clear()
+
+    def check_references(self, exam, language, only=None):
+        # Dry-run one generated input per authored reference before starting the clock.
+        sample = {"questions": {key: {field: value for field, value in question.items()
+                                      if field not in {"hidden_case_count", "shuffle_tests"}}
+                                for key, question in exam["questions"].items()}}
+        for key, question in questions_for(sample, "dry-run", exam.get("exam_id", "exam_001")).items():
+            if only is not None and key != only:
+                continue
+            if "reference_solution" in question:
+                cases = question.get("test-cases", [])
+                case = next((case for case in cases if needs_reference(case)), next(iter(cases), None))
+                if case is not None:
+                    resolve_cases(self.sandbox, exam.get("exam_id", "exam_001"), key, language, question,
+                                  [{"input": case["input"]}])
 
     def set_exam_state(self, state, *, changed_at=None):
         with self.lock:
@@ -291,7 +304,7 @@ class ExamManager:
         submissions = []
         for student in students:
             if tm.grade_result(self.exam_id, student) is None:
-                snapshots = tm.load_student_codes(student, self.exam_id)
+                snapshots = self.student_codes(student)
                 submissions.append((student, self.grade_work(
                     student, {key: value["code"] for key, value in snapshots.items()},
                 )))
@@ -364,11 +377,31 @@ class ExamManager:
             return self.question_cache[student]
         seed = self.exam_data.get("_variant_seed", self.exam_id)
         try:
-            questions = questions_for(self.exam_data, student, seed)
-        except (ValueError, KeyError) as exc:
+            questions = tm.variant_assignment(self.exam_id, student)
+            if questions is None:
+                questions = questions_for(self.exam_data, student, seed)
+                if self.exam_state != "idle":
+                    if self.exam_data.get("shuffle_questions"):
+                        order = list(questions)
+                        random.Random(f"{seed}:{student}").shuffle(order)
+                        questions = {key: questions[key] for key in order}
+                    questions = tm.save_variant_assignment(self.exam_id, student, questions)
+        except (ValueError, KeyError, TypeError) as exc:
             raise InvalidQuestion("A question variant could not be resolved") from exc
         self.question_cache[student] = questions
         return questions
+
+    def student_question_keys(self, student):
+        if self.exam_data.get("question_pools"):
+            return self.student_questions(student)
+        return self.exam_data.get("questions", {})
+
+    def student_codes(self, student):
+        codes = tm.load_student_codes(student, self.exam_id)
+        if self.exam_data.get("question_pools"):
+            assigned = {"q" + key for key in self.student_question_keys(student)}
+            return {key: code for key, code in codes.items() if key in assigned}
+        return codes
 
     def status_questions(self, student):
         if student in self.status_question_cache:
@@ -376,15 +409,15 @@ class ExamManager:
         exam = self.exam_data
         source = self.student_questions(student) if student else exam.get("questions", {})
         order = list(source)
-        if student and exam.get("shuffle_questions"):
-            random.Random(f'{exam.get("_variant_seed", self.exam_id)}:{student}').shuffle(order)
         questions = {}
         fields = ("title", "description", "function_name", "parameters", "return_type", "difficulty",
                   "run-time-limit", "points", "starter_code", "starter-code")
         for key, question in source.items():
             tests = question.get("test-cases", [])
             questions[key] = {field: question[field] for field in fields if field in question}
-            questions[key].update({"test-cases": public_cases(tests), "total_tests": len(tests),
+            examples = [{field: case[field] for field in ("input", "expected", "output", "visible") if field in case}
+                        for case in public_cases(tests)]
+            questions[key].update({"test-cases": examples, "total_tests": len(tests),
                                    "memory-limit": question.get("memory-limit", DEFAULT_RUN_MEMORY)})
             questions[key].setdefault("run-time-limit", 10)
             name = question.get("function_name")
@@ -442,7 +475,7 @@ class ExamManager:
 
     def grade_work(self, student, answers):
         work = {
-            "answers": answers, "language": self.active_language,
+            "answers": answers, "language": self.active_language, "exam_id": self.exam_id,
             "submitted_at": datetime.now(timezone.utc).isoformat(),
         }
         try:
@@ -462,6 +495,11 @@ class ExamManager:
                 raise InvalidQuestion(work["configuration_error"])
             for key, question in work["questions"].items():
                 validate_question(key, question, work["language"])
+            cases_by_question = {
+                key: resolve_cases(self.sandbox, work.get("exam_id", ""), key, work["language"], question,
+                                   question.get("test-cases", []))
+                for key, question in work["questions"].items()
+            }
         except InvalidQuestion as error:
             return {
                 "student_id": student, "submitted_at": work["submitted_at"], "grading": "needs_review",
@@ -474,27 +512,43 @@ class ExamManager:
         for key, question in work["questions"].items():
             question_id = f"q{key}"
             code = work["answers"].get(question_id, "")
-            cases = question.get("test-cases", [])
-            if code.strip():
+            cases = cases_by_question[key]
+            scoring = question.get("scoring", "proportional")
+            if scoring == "manual":
+                tests = []
+            elif code.strip():
                 tests = self.sandbox.grade(code, work["language"], question, cases, final=True)
             else:
                 tests = [{"passed": False, "status": "unanswered"} for _ in cases]
-            passed = sum(test["passed"] for test in tests)
+            for index, (case, verdict) in enumerate(zip(cases, tests)):
+                verdict["case_index"] = case.get("_case_index", index)
             points = question.get("points", 0)
+            total_weight = sum(case.get("weight", 1) for case in cases)
+            passed_weight = sum(case.get("weight", 1) for case, test in zip(cases, tests) if test["passed"])
+            score = None
+            if scoring == "all_or_nothing":
+                score = points if tests and all(test["passed"] for test in tests) else 0
+            elif scoring != "manual":
+                score = round(points * passed_weight / total_weight, 4) if total_weight else 0
             questions.append({
                 "question_id": question_id, "code": code, "tests": tests, "max_points": points,
-                "score": round(points * passed / len(tests), 4) if tests else 0,
+                "score": score,
             })
-        return {
+        result = {
             "student_id": student, "submitted_at": work["submitted_at"], "questions": questions,
             "grading_started_at": grading_started_at,
             "graded_at": datetime.now(timezone.utc).isoformat(),
             "grading_seconds": round(time.perf_counter() - started, 3),
+            "grading_version": work.get("grading_version", 0),
             "total_tests": sum(len(q["tests"]) for q in questions),
             "passed_tests": sum(test["passed"] for q in questions for test in q["tests"]),
-            "score": round(sum(q["score"] for q in questions), 4),
             "max_points": sum(q["max_points"] for q in questions),
         }
+        if any(q["score"] is None for q in questions):
+            result.update(grading="needs_review", grading_error="Elle puanlanacak sorular var.")
+        else:
+            result["score"] = round(sum(q["score"] for q in questions), 4)
+        return result
 
     def process_grades(self):
         while not self.stop.is_set():

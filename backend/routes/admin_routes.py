@@ -4,7 +4,7 @@ import json
 import os
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Blueprint, Response, g, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -12,10 +12,12 @@ from flask import Blueprint, Response, g, jsonify, redirect, render_template, re
 from .. import timemachine as tm
 from .. import login_store
 from ..execution_pool import pool_manager as exam
+from ..grade_admin import adjustment_history, apply_adjustments, change_grade, historical_grade, reopen_submission
+from ..grade_export import workbook
 from ..process_review import exam_thresholds, progsnap_export, review_flags, review_summary
 from ..sandbox import SandboxUnavailable
 from ..similarity import compare_lines, matching_pairs, submitted_answers
-from ..variants import valid_id
+from ..variants import valid_id, validate_exam
 from .auth_routes import code_hash, session_hash, valid_student_no
 
 template_dir = str(Path(__file__).resolve().parents[2] / "frontend_admin")
@@ -27,6 +29,7 @@ AUDITED_ACTIONS = {
     "revoke_student_session": "revoke_student_session", "revoke_admin_session": "revoke_admin_session",
     "extend_exam_time": "extend_time",
     "review_thresholds": "review_thresholds",
+    "student_action": None,
 }
 
 
@@ -76,7 +79,8 @@ def metrics():
         execution = exam.sandbox.metrics()
     except SandboxUnavailable:
         return jsonify(error="Grader metrics unavailable"), 503
-    return jsonify(execution=execution, grading=tm.grading_backlog())
+    return jsonify(execution=execution, grading=tm.grading_backlog(),
+                   previews=exam.preview_queue.metrics(), database=tm.write_metrics())
 
 
 @admin_bp.get("/exam/<exam_id>/audit")
@@ -115,11 +119,51 @@ def revoke_student_session(student_no):
 
 @admin_bp.get("/students")
 def students():
-    return jsonify({student: {
-        "student_id": student, "full_name": f'{info["ad"]} {info["soyad"]}',
-        "ip": info.get("ip"), "current_question": info.get("question"),
-        "last_seen": info.get("timestamp"),
-    } for student, info in exam.get_all_students().items()})
+    with exam.lock:
+        if exam.exam_state == "idle":
+            return jsonify({})
+        rows = tm.student_progress(exam.exam_id)
+    now = datetime.now(timezone.utc)
+    return jsonify({row["student_no"]: {
+        "student_id": row["student_no"], "full_name": f'{row["first_name"]} {row["last_name"]}',
+        "ip": row["ip"], "current_question": row["current_q"], "last_seen": row["last_seen"],
+        "online": bool(row["last_seen"] and (now - datetime.fromisoformat(row["last_seen"])).total_seconds() < 15),
+        "last_save_age": int((now - datetime.fromisoformat(row["last_save"])).total_seconds()) if row["last_save"] else None,
+        "submitted": bool(row["submitted"]), "locked": bool(row["locked"]),
+        "runs": row["runs"], "tests": row["tests"], "session_flags": row["session_flags"],
+    } for row in rows})
+
+
+@admin_bp.post("/exam/<exam_id>/student/<student_no>/<action>")
+def student_action(exam_id, student_no, action):
+    if not valid_student_no(student_no) or action not in {"force_submit", "reopen", "lock", "unlock", "reset_code"}:
+        return jsonify(error="Öğrenci işlemi geçersiz."), 400
+    with exam.lock:
+        exam.refresh_state()
+        if exam_id != exam.exam_id or exam.exam_state not in {"running", "paused"}:
+            return jsonify(error="Etkin sınav değişti veya kapandı."), 409
+        if not tm.roster_student(exam_id, student_no):
+            return jsonify(error="Öğrenci listede bulunamadı."), 404
+        if action == "reopen":
+            if exam.student_state(student_no) == "ended":
+                return jsonify(error="Öğrencinin sınav süresi doldu."), 409
+            data = request.get_json(silent=True) or {}
+            reason = data.get("reason") if isinstance(data, dict) else None
+            if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+                return jsonify(error="Teslimi açmak için gerekçe gerekli."), 400
+            if not reopen_submission(exam_id, student_no, session_hash()[:12], reason.strip()):
+                return jsonify(error="Açılacak teslim bulunamadı."), 409
+        elif action == "force_submit":
+            answers = {key: value["code"] for key, value in exam.student_codes(student_no).items()}
+            exam.queue_submission(student_no, answers)
+        else:
+            code = secrets.token_hex(16) if action == "reset_code" else None
+            tm.change_student_access(exam_id, student_no, action, code_hash(code) if code else None)
+            if code:
+                g.audit_target = student_no
+                return jsonify(access_code=code)
+        g.audit_target = student_no
+        return "", 204
 
 
 @admin_bp.post("/start_exam")
@@ -143,7 +187,30 @@ def start_exam():
         exam.start_exam(data, language)
     except (ValueError, OverflowError, KeyError, TypeError) as exc:
         return jsonify(error=str(exc)), 400
+    except SandboxUnavailable:
+        return jsonify(error="Referans çözüm için çalıştırma hizmetine ulaşılamıyor."), 503
     return jsonify(status="Exam started", mode=language, exam_id=exam.exam_id)
+
+
+@admin_bp.post("/reference_check")
+def reference_check():
+    payload = request.get_json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("exam_data"), dict):
+        return jsonify(error="Sınav JSON dosyası gerekli."), 400
+    data = payload["exam_data"].copy()
+    data["exam_id"] = data.get("exam_id") or "exam_001"
+    language = str(data.get("language", "")).lower().strip()
+    key = payload.get("question_id")
+    try:
+        validate_exam(data, language)
+        if not valid_id(key) or "reference_solution" not in data["questions"].get(key, {}):
+            return jsonify(error="Referans çözüm içeren bir soru seçin."), 400
+        exam.check_references(data, language, only=key)
+    except (ValueError, OverflowError, KeyError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+    except SandboxUnavailable:
+        return jsonify(error="Referans çözüm için çalıştırma hizmetine ulaşılamıyor."), 503
+    return "", 204
 
 
 @admin_bp.post("/roster")
@@ -234,9 +301,11 @@ def playback(exam_id, student_no, question_id=None):
     if not valid_id(exam_id) or not valid_id(student_no):
         return jsonify(error="Invalid playback identifiers"), 400
     records = tm.process_history(exam_id, student_no)
+    assignment = tm.variant_assignment(exam_id, student_no)
+    allowed = None if assignment is None else {"q" + key for key in assignment}
     grouped = {}
     for record in records:
-        if record.get("code") is not None:
+        if record.get("code") is not None and (allowed is None or record["question_id"] in allowed):
             grouped.setdefault(record["question_id"], []).append({
                 "timestamp": record["timestamp"], "code": record["code"],
             })
@@ -324,17 +393,85 @@ def upload_tests(exam_id):
 def get_results(exam_id):
     if not valid_id(exam_id):
         return jsonify(error="Invalid exam identifier"), 400
+    import_legacy_results(exam_id)
+    results = {student: result or {"student_id": student, "grading": "pending"}
+               for student, result in tm.results_for(exam_id).items()}
+    history = adjustment_history(exam_id)
+    return jsonify([apply_adjustments(result, [row for row in history if row["student_no"] == student])
+                    for student, result in results.items()])
+
+
+def import_legacy_results(exam_id):
     root = Path(tm.DB_PATH).parent / "submissions" / exam_id
-    results = {file.stem: json.loads(file.read_text(encoding="utf-8")) for file in root.glob("*.json")}
-    results.update({student: result or {"student_id": student, "grading": "pending"}
-                    for student, result in tm.results_for(exam_id).items()})
-    return jsonify(list(results.values()))
+    results = {}
+    for file in root.glob("*.json"):
+        if valid_id(file.stem):
+            try:
+                result = json.loads(file.read_text(encoding="utf-8"))
+                if isinstance(result, dict):
+                    results[file.stem] = {**result, "student_id": file.stem}
+            except (ValueError, OSError):
+                continue
+    tm.migrate_legacy_results(exam_id, results)
 
 
-@admin_bp.get("/exam/<exam_id>/grades.csv")
-def export_grades(exam_id):
-    if not valid_id(exam_id):
-        return jsonify(error="Invalid exam identifier"), 400
+@admin_bp.get("/exams")
+def list_exams():
+    for directory in (Path(tm.DB_PATH).parent / "submissions").glob("*"):
+        if directory.is_dir() and valid_id(directory.name):
+            import_legacy_results(directory.name)
+    return jsonify(tm.archived_exams())
+
+
+@admin_bp.post("/exam/<exam_id>/grade_adjustment")
+def grade_adjustment(exam_id):
+    data = request.get_json(silent=True)
+    if not valid_id(exam_id) or not isinstance(data, dict):
+        return jsonify(error="Not değişikliği geçersiz."), 400
+    reason = data.get("reason")
+    request_id = data.get("request_id")
+    activity = data.get("activity")
+    key = data.get("question_id")
+    if not valid_id(request_id) or not valid_id(key) or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+        return jsonify(error="Soru, istek kimliği ve gerekçe gerekli."), 400
+    if activity == "override":
+        student = data.get("student_no")
+        score = data.get("score")
+        if not isinstance(student, str) or not valid_student_no(student) or type(score) not in (int, float) or not 0 <= score <= 10000:
+            return jsonify(error="Öğrenci numarası veya puan geçersiz."), 400
+        payload = {"student_no": student, "question_id": key, "score": score}
+    elif activity == "regrade":
+        students = data.get("students", [])
+        index = data.get("case_index")
+        correction = data.get("correction")
+        if (not isinstance(students, list) or any(not isinstance(s, str) or not valid_student_no(s) for s in students)
+                or type(index) is not int or not 0 <= index < 50 or not isinstance(correction, dict)
+                or not correction or correction.keys() - {"input", "expected"}):
+            return jsonify(error="Düzeltme veya öğrenci seçimi geçersiz."), 400
+        payload = {"students": sorted(set(students)), "question_id": key, "case_index": index, "correction": correction}
+    else:
+        return jsonify(error="Not işlemi geçersiz."), 400
+    try:
+        with exam.lock:
+            exam.refresh_state()
+            if exam_id == exam.exam_id and (exam.exam_state != "ended" or exam.pending_close):
+                return jsonify(error="Not düzenlemek için sınavı kapatın."), 409
+            version = change_grade(exam_id, request_id, session_hash()[:12], reason.strip(), activity, payload)
+    except (ValueError, OverflowError, RecursionError) as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(version=version)
+
+
+@admin_bp.get("/exam/<exam_id>/grade_history/<student>/<int:version>")
+def grade_history(exam_id, student, version):
+    if not valid_id(exam_id) or not valid_student_no(student) or version > 2**63 - 1:
+        return jsonify(error="Geçersiz oturum veya öğrenci."), 400
+    result = historical_grade(exam_id, student, version)
+    return (jsonify(result), 200) if result else (jsonify(error="Önceki not bulunamadı."), 404)
+
+
+def grade_rows(exam_id):
+    import_legacy_results(exam_id)
     report = tm.grading_report(exam_id)
     thresholds = exam_thresholds(exam_id)
     questions = sorted({
@@ -342,20 +479,35 @@ def export_grades(exam_id):
         for key in ({"q" + key for key in row["work"].get("questions", {})}
                     | {question["question_id"] for question in row["result"].get("questions", [])})
     })
-    output = io.StringIO(newline="")
-    writer = csv.writer(output)
-    writer.writerow(["student_no", "ad", "soyad", *questions, "total", "submitted_at", "graded_at", "flags_count"])
+    yield ["student_no", "ad", "soyad", *questions, "total", "submitted_at", "graded_at", "flags_count", "adjustments"]
+    history = adjustment_history(exam_id)
     for row in report:
-        result = row["result"]
         student = row["student_no"]
+        changes = [item for item in history if item["student_no"] == student]
+        result = apply_adjustments(row["result"], changes)
         scores = {q["question_id"]: q.get("score") for q in result.get("questions", [])}
         flags = review_flags(tm.process_history(exam_id, student), tm.edit_history(exam_id, student), thresholds)
-        names = [row["first_name"] or "", row["last_name"] or ""]
-        safe_names = ["'" + name if name.lstrip().startswith(("=", "+", "-", "@")) else name for name in names]
-        writer.writerow([
-            student, *safe_names, *(scores.get(q) for q in questions), result.get("score"),
+        yield [
+            student, row["first_name"] or "", row["last_name"] or "",
+            *(scores.get(q) for q in questions), result.get("score"),
             result.get("submitted_at", row["work"].get("submitted_at")), result.get("graded_at"), len(flags),
-        ])
+            json.dumps(changes, ensure_ascii=False) if changes else "",
+        ]
+
+
+@admin_bp.get("/exam/<exam_id>/grades.csv")
+@admin_bp.get("/exam/<exam_id>/grades.xlsx")
+def export_grades(exam_id):
+    if not valid_id(exam_id):
+        return jsonify(error="Invalid exam identifier"), 400
+    if request.path.endswith(".xlsx"):
+        return send_file(workbook(grade_rows(exam_id)), download_name=f"{exam_id}-grades.xlsx", as_attachment=True,
+                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    output = io.StringIO(newline="")
+    csv.writer(output).writerows([
+        "'" + cell if isinstance(cell, str) and cell.lstrip().startswith(("=", "+", "-", "@")) else cell
+        for cell in row
+    ] for row in grade_rows(exam_id))
     return send_file(io.BytesIO(output.getvalue().encode("utf-8-sig")),
                      download_name=f"{exam_id}-grades.csv", mimetype="text/csv", as_attachment=True)
 
@@ -387,7 +539,8 @@ def export_progsnap2(exam_id):
             return jsonify(error="Export is available after the exam closes"), 409
         if not tm.participants(exam_id, consenting_only=True):
             return jsonify(error="No consenting participants"), 404
-        archive = progsnap_export(exam_id, secret)
+        archive = progsnap_export(exam_id, secret, sequential=request.args.get("subject_ids") == "sequential")
+        tm.record_research_export(exam_id)
     return send_file(archive, download_name=f"{exam_id}-progsnap2.zip", as_attachment=True)
 
 

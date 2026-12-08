@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .routes.auth_routes import valid_student_no
 from .timemachine import _columns, migrate_exam_scope
-from .variants import valid_id
+from .variants import assigned_keys, valid_id
 
 
 def instant(value):
@@ -61,7 +61,7 @@ def recover(database, history, exam_id, apply=False):
         if current is None or current[0] not in {"running", "paused"}:
             raise ValueError("The backup must contain this exam in running or paused state")
         _, language, definition, started_at = current
-        questions = {"q" + question for question in json.loads(definition)["questions"]}
+        definition = json.loads(definition)
         started = instant(started_at)
         scoped = "exam_id" in _columns(conn, "students")
         scope = " AND exam_id = ?" if scoped else ""
@@ -80,7 +80,14 @@ def recover(database, history, exam_id, apply=False):
             if not known or finalized:
                 ignored += 1
                 continue
-            drafts, skipped = newest_drafts(file, questions, language)
+            assignment = None
+            if _columns(conn, "variant_assignments"):
+                assignment = conn.execute("SELECT questions FROM variant_assignments WHERE exam_id=? AND student_no=?",
+                                          (exam_id, student)).fetchone()
+            keys = json.loads(assignment[0]) if assignment else assigned_keys(
+                definition, student, definition.get("_variant_seed", exam_id),
+            )
+            drafts, skipped = newest_drafts(file, {"q" + key for key in keys}, language)
             malformed += skipped
             for question, (timestamp, code) in drafts.items():
                 existing = conn.execute(

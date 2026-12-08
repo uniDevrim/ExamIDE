@@ -1,7 +1,6 @@
 """Single-use, network-disabled Docker execution for submissions."""
 
 import json
-import logging
 import math
 import os
 import secrets
@@ -15,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from . import driver_generator
+from .telemetry import log
 
 LANGUAGES = ("python", "cpp", "csharp")
 IMAGE = "exam-grader-iso"
@@ -260,10 +260,8 @@ class Sandbox:
             yield
         finally:
             self.trace.reset(token)
-            logging.getLogger("gunicorn.error").info(json.dumps({
-                "event": "sandbox_execution", "language": language, "memory_mib": memory_mib,
-                **{key: round(value, 2) for key, value in trace.items()},
-            }))
+            log("sandbox_execution", language=language, memory_mib=memory_mib,
+                **{key: round(value, 2) for key, value in trace.items()})
 
     def metrics(self):
         with self.pool_lock:
@@ -557,6 +555,17 @@ class Sandbox:
         if not cases:
             return []
         expected = [case.get("expected", case.get("output", "")) for case in cases]
+        results = self.case_outputs(code, language, question, cases, isolate=final)
+        for row, target in zip(results, expected):
+            error = row["status"] == "error"
+            passed = not error and compare_output(row["actual"], target)
+            row.update(expected=target, passed=passed)
+            if not error:
+                row.update(status="passed" if passed else "failed", error_type=None if passed else "wrong_answer")
+        return results
+
+    def case_outputs(self, code, language, question, cases, *, isolate=False):
+        """Execute input-only cases and decode observed outputs on the host."""
         name = question.get("function_name")
         groups = [[case] for case in cases]
         if name and self.strategy == "warm-batch":
@@ -581,16 +590,24 @@ class Sandbox:
             runs = self.execute(language, code, inputs, function=bool(name),
                                 timeout=question.get("run-time-limit", 10),
                                 memory_mib=question.get("memory-limit", DEFAULT_RUN_MEMORY),
-                                isolate_on_crash=bool(final and name and len(groups) == 1 and len(cases) > 1))
+                                isolate_on_crash=bool(isolate and name and len(groups) == 1 and len(cases) > 1))
         except OutputLimitExceeded:
             runs = [(125, b"", b"Compiler output exceeded its limit", "output_limit")] * len(groups)
         except Exception as exc:
             raise SandboxUnavailable("Grading service unavailable") from exc
 
+        if len(runs) != len(groups):
+            raise SandboxUnavailable("Incomplete execution response")
         results = []
         for group, (_, nonce), (status, stdout, stderr, phase) in zip(groups, inputs, runs):
             if status:
                 rows = [_run_error(status, stdout, stderr, phase)] * len(group)
+                message = rows[0]["message"]
+                if phase == "compile" and name:
+                    if language == "cpp" and "main(" in message and "redefinition" in message:
+                        rows[0]["message"] = "Bu soruda main() tanımlamayın. Yalnızca istenen fonksiyonu yazın.\n" + message
+                    if language == "csharp" and "CS0246" in message and "Solution" in message:
+                        rows[0]["message"] = "İstenen metodu Solution sınıfı içinde tanımlayın.\n" + message
             elif nonce:
                 try:
                     rows = parse_results(stdout, nonce, len(group))
@@ -600,15 +617,10 @@ class Sandbox:
             else:
                 rows = [{"status": "success", "output": stdout.decode("utf-8", "replace")}]
             for row in rows:
-                index = len(results)
-                actual = row.get("output")
-                error = row["status"] == "error"
-                passed = not error and compare_output(actual, expected[index])
                 results.append({
-                    "index": index, "actual": actual, "expected": expected[index], "passed": passed,
-                    "status": "error" if error else ("passed" if passed else "failed"),
+                    "index": len(results), "actual": row.get("output"), "status": row["status"],
                     "stdout": row.get("stdout", ""), "error_message": row.get("message"),
-                    "error_type": row.get("error_type", "runtime") if error else (None if passed else "wrong_answer"),
+                    "error_type": row.get("error_type", "runtime") if row["status"] == "error" else None,
                 })
         return results
 

@@ -14,6 +14,21 @@
                 </div>
             </div>
             <div class="accordion-body" style="padding:0;">
+                <form id="studentActionForm" class="d-flex flex-wrap gap-2 align-items-end p-3">
+                    <label>Öğrenci numarası <input name="student" class="form-control" required></label>
+                    <label>İşlem
+                        <select name="activity" class="form-select">
+                            <option value="force_submit">Son taslağı teslim et</option>
+                            <option value="reopen">Teslimi yeniden aç</option>
+                            <option value="lock">Oturumu kilitle</option>
+                            <option value="unlock">Kilidi aç</option>
+                            <option value="reset_code">Yeni erişim kodu ver</option>
+                        </select>
+                    </label>
+                    <label>Yeniden açma gerekçesi <input name="reason" class="form-control" maxlength="500"></label>
+                    <div><button class="btn btn-outline-primary" type="submit">Uygula</button></div>
+                    <p id="studentActionStatus" role="status" class="w-100 mb-0"></p>
+                </form>
                 <div class="table-responsive">
                     <table class="table">
                         <thead>
@@ -24,6 +39,10 @@
                                 <th>Mevcut Soru</th>
                                 <th>Durum</th>
                                 <th>Son Görülme</th>
+                                <th>Teslim</th>
+                                <th>Çalıştırma / Test</th>
+                                <th>Oturum İşareti</th>
+                                <th>Son Kayıt</th>
                                 <th>Aksiyonlar</th>
                             </tr>
                         </thead>

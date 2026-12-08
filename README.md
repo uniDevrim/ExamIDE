@@ -6,6 +6,8 @@ ExamIDE, yerel laboratuvar ağında programlama sınavı düzenlemek ve Python, 
 
 Docker Engine ve Docker Compose 2.24.4 veya üstünü kullanın. İmajları ve ön yüz paketlerini bağlantı açıkken hazırlayın. Yerel ağ oturumundan önce laboratuvar ana makinesinin dış ağ erişimini kurumun ağ yapılandırmasıyla sınırlandırın. Nginx laboratuvara HTTPS sunar. Arka uç, değerlendirme servisi ve Docker vekili ayrı iç ağlarda çalışır.
 
+Ubuntu kurulumu, çevrimdışı dağıtım, Windows istemcileri, `examide doctor` ve veri saklama adımları için [laboratuvar kurulum kılavuzuna](docs/LAB_SETUP.md) bakın.
+
 Kökteki `.env` dosyasına laboratuvar arayüzünün IP adresini ve birbirinden farklı üç rastgele değer ekleyin. Her değer için `python -c "import secrets; print(secrets.token_urlsafe(32))"` komutunu ayrı ayrı çalıştırabilirsiniz. Kurumun laboratuvar tarayıcılarında güvenilen sertifikayı ve anahtarını `EXAMIDE_TLS_DIR` dizinine `fullchain.pem` ve `privkey.pem` adlarıyla yerleştirin. Öğrencilerin kullanacağı HTTPS adresinin adı sertifikayla eşleşmelidir.
 
 ```dotenv
@@ -61,6 +63,12 @@ Soru düzeyinde `variables` ile tam sayı aralıkları tanımlanabilir. Testlerd
 ```
 
 Soru sırası ve soru değişkenleri oturum, öğrenci ve sunucu tohumuna bağlıdır. Önizleme ve final değerlendirmesi aynı değişkenleri kullanır.
+
+- `question_pools` içinde her dizi bir soru yuvasıdır. Örneğin `[["A1","A2"],["B1","B2"]]` ile her öğrenciye iki havuzdan birer soru ve havuz dışındaki bütün sorular verilir. Aynı kimlik iki havuza eklenemez.
+- Soru veya test değişkenleri için `{"type":"integer","min":1,"max":10}`, `{"type":"list","length":3,"min":0,"max":9}` ve `{"type":"string","length":5,"alphabet":"ABC"}` yazılabilir. Tam değişken başvurusu sayı, dizi veya dize türünü korur.
+- `reference_solution` geçerli sınav dilindeki örnek çözümün kaynak kodudur. `expected` veya `output` bulunmayan testlerde çıktı yalıtılmış yürütmeyle üretilir. Açık bir referans testinin girdisi örneklerde gösterilir, beklenen çıktısı açık test çalıştırıldığında gösterilir. Sınav başladığında her referans çözüm bir örnek girdiyle sınanır. Öğretim elemanı aynı denetimi önceden Sınav Oluşturma panelinden çalıştırabilir.
+- Soru düzeyindeki `shuffle_tests` sırayı karıştırır ve `hidden_case_count` seçilecek gizli test sayısını belirler. Açık testler korunur. Test başına isteğe bağlı `weight` oransal puanlamada kullanılır. `scoring` için `all_or_nothing` ya da `manual` seçilebilir.
+- Sonuçlar paneli oturum seçimi, CSV ve XLSX, teslim oynatma ve gerekçeli not düzenlemeyi destekler. Bir düzeltmenin test numarası, JSON dosyasındaki test sırasına karşılık gelir. Elle verilen puanlar tekrar puanlamadan sonra da geçerlidir. Öğrenci tablosu etkin oturumda teslimi yeniden açma, taslağı teslim etme, oturumu kilitleme ve kod yenileme işlemlerini sunar.
 
 ## Yürütme ve kurtarma
 

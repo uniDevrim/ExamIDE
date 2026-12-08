@@ -20,13 +20,13 @@
         /**
          * Called by the "İzle" button in the student list.
          */
-        async function loadPlayback(studentNo, studentName) {
-            if (!globalExamId) return;
+        async function loadPlayback(studentNo, studentName, examId = globalExamId, archived = false) {
+            if (!examId) return;
             _pbStopRefresh();
             const selection = ++playbackSelection;
             _pbStudentNo   = studentNo;
             _pbStudentName = studentName || studentNo;
-            _pbExamId      = globalExamId;
+            _pbExamId      = examId;
             _pbLiveData    = {};
             _pbHistoryData = {};
             _pbHistoryFrames = [];
@@ -45,6 +45,11 @@
             document.getElementById('playbackStatus').textContent = 'Yükleniyor...';
             document.getElementById('playbackCode').value = '';
             document.getElementById('playbackFlags').replaceChildren();
+            document.getElementById('btnModeLive').disabled = archived;
+            if (archived) {
+                _pbSetHistoryMode();
+                return;
+            }
 
             // Show live mode UI, hide history slider
             _pbSetLiveMode();

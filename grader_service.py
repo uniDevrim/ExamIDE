@@ -8,12 +8,14 @@ from flask import Flask, jsonify, request
 
 from backend.grader_transport import BODY_LIMIT, decode_request, encode_runs
 from backend.sandbox import OutputLimitExceeded, Sandbox, SandboxUnavailable
+from backend.telemetry import install as install_telemetry
 
 
 def create_runner(sandbox, token):
     if len(token) < 32:
         raise ValueError("EXAMIDE_GRADER_TOKEN must be at least 32 characters")
     app = Flask(__name__)
+    install_telemetry(app, trust_proxy=True)
     app.config["MAX_CONTENT_LENGTH"] = BODY_LIMIT
 
     def authorized():
