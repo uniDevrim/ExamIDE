@@ -16,7 +16,8 @@ const exam = {
         '1': { title: 'Array <values>', description, points: 50, 'run-time-limit': 5, 'memory-limit': 128,
             'test-cases': [{ input: 'hello\n', expected: 'hello' }] },
         '2': { title: 'Second question', description: 'Echo again.', points: 50,
-            'run-time-limit': 5, 'memory-limit': 128, 'test-cases': [{ input: 'other', expected: 'other' }] },
+            'run-time-limit': 5, 'memory-limit': 128,
+            'test-cases': [{ input: null, expected: null }, { input: '', expected: '' }] },
     },
 };
 
@@ -134,6 +135,8 @@ async function main() {
         }
         await student.waitForFunction(() => pendingPreview === null);
         assert(!(await student.locator('#outputBody').innerText()).includes('Stale preview response'));
+        assert.deepEqual(await student.locator('#questionBody .example-content code').allTextContents(),
+            ['null', 'null', '', '']);
         await student.unroute('**/api/client/test');
         await student.locator('#tab-0').click();
         await student.locator('#btnRunCode').click();

@@ -866,11 +866,11 @@ function _loadQuestionsFromApi(questionsObj, examData, order) {
 
         const examples = visibleTests.map((tc, i) => {
             let inVal = tc.input;
-            if (typeof inVal === 'object' && inVal !== null) {
+            if (typeof inVal === 'object') {
                 inVal = JSON.stringify(inVal);
             }
             let outVal = tc.expected !== undefined ? tc.expected : tc.output;
-            if (typeof outVal === 'object' && outVal !== null) {
+            if (typeof outVal === 'object') {
                 outVal = JSON.stringify(outVal);
             }
             return {
