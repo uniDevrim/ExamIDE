@@ -1,7 +1,6 @@
 services:
   docker-proxy:
     image: tecnativa/docker-socket-proxy
-    privileged: true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
@@ -11,9 +10,9 @@ services:
       - EXEC=1
       - VOLUMES=0
       - FLASK_DEBUG=0
-      - NETWORKS=1
+      - NETWORKS=0
     networks:
-      - internal-network
+      - docker-control
     restart: always
 
   backend:
@@ -25,15 +24,20 @@ services:
     volumes:
       - grader_data:/app/grader
     env_file:
-      - ./.env
+      - path: ./.env
+        required: false
     environment:
       - PYTHONPATH=/app
       - DOCKER_HOST=tcp://docker-proxy:2375
+      - EXAMIDE_SQLITE_SYNC=${EXAMIDE_SQLITE_SYNC:-FULL}
+      - EXAMIDE_EXECUTION_STRATEGY=${EXAMIDE_EXECUTION_STRATEGY:-warm-batch}
     restart: always
     depends_on:
       - docker-proxy
+      - grader-base
     networks:
       - internal-network
+      - docker-control
 
   nginx:
     image: nginx:alpine
@@ -44,6 +48,7 @@ services:
     depends_on:
       - backend
     networks:
+      - lab-edge
       - internal-network
     restart: always
 
@@ -52,10 +57,16 @@ services:
       context: ./grader
       dockerfile: Dockerfile.exec
     image: exam-grader-iso
+    command: ["/bin/true"]
+    network_mode: none
 
 networks:
-  internal-network:
+  lab-edge:
     driver: bridge
+  internal-network:
+    internal: true
+  docker-control:
+    internal: true
 
 volumes:
   grader_data:
