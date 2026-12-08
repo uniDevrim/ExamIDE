@@ -25,6 +25,7 @@ from backend.process_review import pseudonym, review_flags
 from backend.preview_queue import PreviewQueue
 from backend.recover_drafts import recover
 from backend.sandbox import OutputLimitExceeded, Sandbox, SandboxUnavailable, compare_output, container_config, parse_results
+from backend.similarity import compare_lines, fingerprints, normalize
 from backend.variants import questions_for
 from grader_service import create_runner, worker_exit
 
@@ -58,6 +59,14 @@ def unsafe_variant_exam():
         "variables": {"result": {"multiply": ["offset", 1357]}},
     }]
     return exam
+
+
+class ExamClock(datetime):
+    instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.instant.astimezone(tz) if tz else cls.instant.replace(tzinfo=None)
 
 
 class ExamFlow(unittest.TestCase):
@@ -424,6 +433,163 @@ class ExamFlow(unittest.TestCase):
         self.start()
         pool_manager.exam_started_at -= timedelta(hours=1)
         self.assertEqual(self.student.get("/api/client/exam/status").json["state"], "ended")
+
+    def test_extension_restores_global_and_individual_deadlines_and_keeps_cutoff(self):
+        path = f"exam/{EXAM['exam_id']}/extend_time"
+        response = self.admin.post("/api/admin/roster", headers=self.csrf, data={
+            "roster": (io.BytesIO(b"student_no,first_name,last_name\n12345,First,Student\n54321,Second,Student\n"),
+                       "roster.csv"),
+        })
+        codes = {row["student_no"]: row["access_code"] for row in csv.DictReader(io.StringIO(response.text))}
+        self.code = codes["12345"]
+        second = self.app.test_client()
+        ExamClock.instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with (patch("backend.execution_pool.datetime", ExamClock),
+              patch("backend.routes.client_routes.datetime", ExamClock),
+              patch.object(pool_manager, "save_grace", 15)):
+            self.start()
+            self.assertEqual(second.post("/login", data={
+                "ogrenci_no": "54321", "access_code": codes["54321"],
+            }).status_code, 302)
+            self.assertEqual(self.admin.post("/api/admin/" + path, json={"minutes": 1}).status_code, 403)
+            self.assertEqual(self.admin_post(path, {"minutes": True}).status_code, 400)
+            self.assertEqual(self.admin_post(path, {"minutes": 1, "student_no": "99999"}).status_code, 404)
+            self.assertEqual(self.admin_post(path, {"minutes": 1}).json["added_seconds"], 60)
+            self.assertEqual(self.admin_post(path, {"minutes": 2, "student_no": "54321"}).status_code, 200)
+            pool_manager.restore()
+            first_status = self.student.get("/api/client/exam/status").json
+            second_status = second.get("/api/client/exam/status").json
+            self.assertEqual((first_status["remaining_seconds"], second_status["remaining_seconds"]), (1860, 1980))
+            ExamClock.instant += timedelta(seconds=1861)
+            first_status = self.student.get("/api/client/exam/status").json
+            self.assertEqual(first_status["state"], "ended")
+            self.assertTrue(first_status["pending_close"])
+            self.assertEqual(second.get("/api/client/exam/status").json["state"], "running")
+            self.assertEqual(self.admin_post(path, {"minutes": 1, "student_no": "12345"}).status_code, 409)
+            pool_manager.restore()
+            cutoff = pool_manager.student_cutoffs["12345"].timestamp()
+            payload = {
+                "exam_id": EXAM["exam_id"], "question_id": "q1", "code": "individual final draft",
+                "edited_at": cutoff,
+            }
+            self.assertEqual(self.student.post("/api/client/save_code", json=payload).status_code, 200)
+            payload["edited_at"] += 0.5
+            self.assertEqual(self.student.post("/api/client/save_code", json=payload).status_code, 403)
+            self.assertEqual(self.student.post("/api/client/test", json={"question_id": "q1", "code": "x"}).status_code,
+                             403)
+            self.assertEqual(self.admin_post("pause_exam").status_code, 200)
+            ExamClock.instant += timedelta(seconds=20)
+            self.assertEqual(second.get("/api/client/exam/status").json["remaining_seconds"], 119)
+            job = tm.next_grade()
+            self.assertEqual(job[1], "12345")
+            self.assertEqual(job[2]["answers"], {"q1": "individual final draft"})
+            self.assertEqual(self.admin_post("resume_exam").status_code, 200)
+            self.assertEqual(second.get("/api/client/exam/status").json["remaining_seconds"], 119)
+            first = self.student.get("/api/client/exam/status").json
+            self.assertEqual((first["remaining_seconds"], first["elapsed_seconds"]), (0, 1860))
+        audit = self.admin.get(f"/api/admin/exam/{EXAM['exam_id']}/audit").json
+        self.assertEqual([entry["target"] for entry in audit if entry["action"] == "extend_time"], ["54321", "all"])
+
+    def test_auto_pause_uses_last_durable_running_checkpoint(self):
+        ExamClock.instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with (patch("backend.execution_pool.datetime", ExamClock),
+              patch.object(pool_manager, "auto_pause_on_restart", True)):
+            self.start()
+            ExamClock.instant += timedelta(seconds=50)
+            pool_manager.refresh_state()
+            ExamClock.instant += timedelta(minutes=5)
+            pool_manager.initialize()
+            self.assertEqual(pool_manager.exam_state, "paused")
+            self.assertEqual(pool_manager.remaining_seconds(), 1750)
+            self.assertEqual(pool_manager.exam_paused_at, ExamClock.instant - timedelta(minutes=5))
+            self.assertEqual(tm.load_exam_session()["state"], "paused")
+            self.assertEqual(self.admin_post("resume_exam").status_code, 200)
+            self.assertEqual(pool_manager.deadline(), ExamClock.instant + timedelta(seconds=1750))
+
+    def test_edit_metadata_is_deduplicated_and_review_thresholds_are_exam_scoped(self):
+        self.start()
+        self.save({"q1": "x" * 120})
+        stamp = datetime.now(timezone.utc).timestamp()
+        edit = {
+            "id": "smoke-replacement", "question_id": "q1", "timestamp": stamp,
+            "range_offset": 0, "range_length": 120, "inserted_length": 120, "characters": 120,
+            "source": "input", "text": "this extra field is not stored",
+        }
+        payload = {"exam_id": EXAM["exam_id"], "question_id": "q1", "code": "y" * 120, "edited_at": stamp,
+                   "edit_events": [edit, {**edit, "id": "invalid", "characters": 999}]}
+        for _ in range(2):
+            self.assertEqual(self.student.post("/api/client/save_code", json=payload).status_code, 200)
+        pool_manager.initialize()
+        events = tm.edit_history(EXAM["exam_id"], "12345")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["characters"], 120)
+        self.assertNotIn("text", events[0])
+        path = f"exam/{EXAM['exam_id']}/review"
+        self.assertEqual(self.student.get("/api/admin/" + path).status_code, 403)
+        summary = self.admin.get("/api/admin/" + path).json["students"][0]
+        self.assertEqual(summary["counts"], {"block_insertion": 1})
+        self.assertEqual(summary["latest_flag"]["evidence"], "edit")
+        self.assertEqual(self.admin_post(path + "/thresholds", {"block_size": 150, "chars_per_minute": 400}).status_code,
+                         200)
+        pool_manager.restore()
+        playback = self.admin.get(f"/api/admin/playback/{EXAM['exam_id']}/12345").json
+        self.assertEqual(playback["thresholds"]["block_size"], 150)
+        self.assertEqual(playback["flags"], [])
+
+    def test_typing_rate_and_post_focus_burst_use_edit_timestamps(self):
+        epoch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        def event(seconds, kind, **extra):
+            return {"timestamp": (epoch + timedelta(seconds=seconds)).isoformat(),
+                    "kind": kind, "question_id": "q1", **extra}
+
+        state = [event(7, "focus_lost"), event(9, "focus_returned")]
+        edits = [event(second, "edit", source="type", characters=20) for second in range(6)]
+        edits.extend([event(10, "edit", source="input", characters=130),
+                      event(11, "edit", source="undo", characters=160)])
+        flags = review_flags(state, edits, {"block_size": 100, "chars_per_minute": 400})
+        self.assertEqual([flag["kind"] for flag in flags],
+                         ["writing_rate", "focus_gap", "block_insertion", "post_focus_insertion"])
+        later = event(25, "autosave", code="z" * 140)
+        previous = event(21, "autosave", code="")
+        previous["timestamp"] = previous["timestamp"].removesuffix("+00:00")
+        fallback = review_flags([previous, later], edits, {"block_size": 100, "chars_per_minute": 400})
+        self.assertTrue(any(flag.get("evidence") == "snapshot" for flag in fallback))
+
+    def test_final_code_similarity_is_admin_only_and_displays_changed_lines(self):
+        self.start()
+        path = f"/api/admin/exam/{EXAM['exam_id']}/similarity"
+        first = (
+            "def f(items):\n    output = []\n    for item in items:\n        if item.strip():\n"
+            "            output.append(item.strip())\n    return output\n"
+            "print(' '.join(f([input()])))\n"
+        )
+        second = first.replace("output", "cleaned").replace("item", "word") + "# final comment\n"
+        pool_manager.queue_submission("12345", {"q1": first})
+        pool_manager.queue_submission("54321", {"q1": second, "q2": "pass"})
+        self.assertEqual(self.student.get(path).status_code, 403)
+        self.assertEqual(self.admin.get(path).status_code, 409)
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        self.assertEqual(self.admin.get(path).json["questions"], ["q1", "q2"])
+        report = self.admin.get(path, query_string={"question": "q1"}).json
+        self.assertEqual([(pair["left"], pair["right"], pair["score"]) for pair in report["pairs"]],
+                         [("12345", "54321", 1.0)])
+        diff = self.admin.get(path, query_string={"question": "q1", "left": "12345", "right": "54321"}).json
+        self.assertIn([None, [8, "# final comment"]], [[row["left"], row["right"]] for row in diff["rows"]])
+
+    def test_similarity_normalizes_identifiers_and_ignores_starter_and_comments(self):
+        for language, starter in (("python", "import sys"), ("cpp", "#include <iostream>"),
+                                  ("csharp", "using System;")):
+            lhs = ("for x in values:\n    if x < 5:\n        print(x * x + 2)\n"
+                   if language == "python" else "for (int x = 0; x < 20; ++x) { if (x > 2) { emit(x * x + 3); } }")
+            comment = "# example" if language == "python" else "/* example */"
+            rhs = lhs.replace("x", "y") + "\n" + comment
+            with self.subTest(language=language):
+                original = normalize(lhs, language)
+                self.assertEqual(normalize(starter + "\n" + rhs, language, starter), original)
+                self.assertGreater(len(fingerprints(original)), 0)
+        comparison = compare_lines("\n".join(str(line) for line in range(225)), "different")
+        self.assertEqual((len(comparison["rows"]), comparison["next_offset"]), (200, 200))
 
     def test_grace_keeps_unsaved_answer_across_end_and_restart(self):
         self.start()

@@ -5,52 +5,129 @@ import hashlib
 import hmac
 import io
 import os
-from datetime import datetime
+from collections import Counter, defaultdict, deque
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from . import timemachine as tm
 
 
-def review_flags(records):
-    block_size = int(os.getenv("EXAMIDE_REVIEW_BLOCK_SIZE", "100"))
-    rate = int(os.getenv("EXAMIDE_REVIEW_CHARS_PER_MINUTE", "400"))
+REVIEW_SIGNALS = {"block_insertion", "writing_rate", "post_focus_insertion", "paste"}
+PROCESS_SIGNALS = {"paste", "cut", "copy", "drop", "contextmenu", "reference", "concurrent_login",
+                   "ip_change", "fullscreen_enter", "fullscreen_exit", "window_small", "idle"}
+
+
+def default_thresholds():
+    return {"block_size": int(os.getenv("EXAMIDE_REVIEW_BLOCK_SIZE", "100")),
+            "chars_per_minute": int(os.getenv("EXAMIDE_REVIEW_CHARS_PER_MINUTE", "400"))}
+
+
+def exam_thresholds(exam_id):
+    return tm.review_settings(exam_id) or default_thresholds()
+
+
+def snapshot_insertions(previous, current):
+    old = "".join(previous.split())
+    new = "".join(current.split())
+    if new.startswith(old):
+        return len(new) - len(old)
+    if max(len(old), len(new)) > 4096:
+        return max(0, len(new) - len(old))
+    return sum(end - start for tag, _, _, start, end in SequenceMatcher(None, old, new).get_opcodes()
+               if tag in {"insert", "replace"})
+
+
+def event_time(record):
+    when = datetime.fromisoformat(record["timestamp"])
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def review_flags(records, edits=(), thresholds=None):
+    thresholds = thresholds or default_thresholds()
+    block_size = thresholds["block_size"]
+    rate = thresholds["chars_per_minute"]
     previous = {}
+    last_edit = {}
+    typing = defaultdict(deque)
+    typing_counts = Counter()
+    last_rate_flag = {}
     flags = []
     lost_focus = None
     returned = None
-    for record in records:
-        when = datetime.fromisoformat(record["timestamp"])
+    timeline = [(event_time(record), record) for record in [*records, *edits]]
+    for when, record in sorted(timeline, key=lambda event: (event[0], event[1].get("code") is not None)):
         kind = record.get("kind")
         question = record.get("question_id")
         code = record.get("code")
+        info = {"timestamp": when.isoformat(), "question_id": question}
         if kind == "focus_lost" and lost_focus is None:
             lost_focus = when
+            returned = None
         elif kind == "focus_returned" and lost_focus:
-            flags.append({"kind": "focus_gap", "timestamp": record["timestamp"],
-                          "question_id": question, "seconds": max(0, round((when - lost_focus).total_seconds()))})
+            flags.append(dict(info, kind="focus_gap", seconds=max(0, round((when - lost_focus).total_seconds()))))
             lost_focus = None
             returned = when
-        elif kind in {"paste", "cut", "copy", "reference", "concurrent_login", "ip_change"}:
-            flags.append({"kind": kind, "timestamp": record["timestamp"], "question_id": question})
-        if code is None:
-            continue
-        prior = previous.get(question)
-        previous[question] = (code, when)
-        if prior:
-            old_code, old_time = prior
-            growth = len(code) - len(old_code)
+        elif kind in PROCESS_SIGNALS:
+            flags.append(dict(info, kind=kind))
+
+        if kind == "edit":
+            last_edit[question] = when
+        if kind == "edit" and record["source"] in {"input", "type"}:
+            characters = record["characters"]
+            evidence = "edit"
+            large = record["source"] != "type" and characters >= block_size
+            recent = typing[question]
+            while recent and (when - recent[0][0]).total_seconds() > 20:
+                typing_counts[question] -= recent.popleft()[1]
+            if characters and not large:
+                recent.append((when, characters))
+                typing_counts[question] += characters
+            seconds = (when - recent[0][0]).total_seconds() if recent else 0
+            alert_after = last_rate_flag.get(question)
+            fast = (characters > 0 and not large and seconds >= 5 and typing_counts[question] >= 20
+                    and typing_counts[question] * 60 >= rate * seconds
+                    and (alert_after is None or (when - alert_after).total_seconds() >= 60))
+            if fast:
+                last_rate_flag[question] = when
+        elif code is not None:
+            prior = previous.get(question)
+            previous[question] = (code, when)
+            if prior is None:
+                continue
+            old, old_time = prior
+            if question in last_edit and last_edit[question] > old_time:
+                continue
+            characters = snapshot_insertions(old, code)
+            evidence = "snapshot"
             seconds = (when - old_time).total_seconds()
-            reasons = []
-            if growth >= block_size:
-                reasons.append("block_insertion")
-            if growth >= 20 and seconds >= 2 and growth * 60 / seconds >= rate:
-                reasons.append("writing_rate")
-            if growth >= block_size and returned and 0 <= (when - returned).total_seconds() <= 15:
-                reasons.append("post_focus_insertion")
-            flags.extend({"kind": reason, "timestamp": record["timestamp"],
-                          "question_id": question, "characters": growth} for reason in reasons)
+            large = characters >= block_size
+            fast = characters >= 20 and seconds >= 2 and characters * 60 >= rate * seconds
+        else:
+            continue
+        if large:
+            flags.append(dict(info, kind="block_insertion", characters=characters, evidence=evidence))
+            if returned and 0 <= (when - returned).total_seconds() <= 15:
+                flags.append(dict(info, kind="post_focus_insertion", characters=characters, evidence=evidence))
+        if fast:
+            observed = typing_counts[question] if evidence == "edit" else characters
+            flags.append(dict(info, kind="writing_rate", characters=observed, evidence=evidence))
     return flags
 
+
+def review_summary(exam_id, thresholds):
+    rows = []
+    for student in tm.review_roster(exam_id):
+        student_no = student["student_no"]
+        flags = review_flags(tm.process_history(exam_id, student_no), tm.edit_history(exam_id, student_no), thresholds)
+        counts = Counter(flag["kind"] for flag in flags)
+        rows.append({
+            **student, "flags_count": len(flags), "counts": dict(counts),
+            "focus_away_seconds": sum(flag.get("seconds", 0) for flag in flags),
+            "priority": sum(counts[kind] for kind in REVIEW_SIGNALS),
+            "latest_flag": flags[-1] if flags else None,
+        })
+    return sorted(rows, key=lambda row: (-row["priority"], row["student_no"]))
 
 def pseudonym(secret, exam_id, student):
     message = f"{exam_id}\0{student}".encode()

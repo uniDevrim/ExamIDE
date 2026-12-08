@@ -80,7 +80,7 @@ def login():
                 pool_manager.add_student(student, info, ip=request.remote_addr)
                 identifier = secrets.token_hex(32)
                 login_store.open_login(code_hash(identifier), exam_id, student,
-                                       max(0, pool_manager.remaining_seconds()) + 3600,
+                                       max(0, pool_manager.remaining_seconds(student)) + 3600,
                                        ip_changed=bool(previous and previous["ip"] != request.remote_addr))
                 session.clear()
                 session.permanent = True

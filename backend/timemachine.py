@@ -69,7 +69,8 @@ def init_db():
                     paused_at             TEXT,
                     total_paused_secs     REAL    NOT NULL DEFAULT 0.0,
                     updated_at            TEXT    NOT NULL DEFAULT '',
-                    pending_close         INTEGER NOT NULL DEFAULT 0
+                    pending_close         INTEGER NOT NULL DEFAULT 0,
+                    last_running_at       TEXT
                 );
 
                 INSERT OR IGNORE INTO exam_session (id, updated_at)
@@ -111,6 +112,18 @@ def init_db():
                 );
                 CREATE INDEX IF NOT EXISTS idx_process_student
                     ON process_log (exam_id, student_no, id);
+                CREATE TABLE IF NOT EXISTS edit_events (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL, event_id TEXT NOT NULL,
+                    question_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL,
+                    range_offset INTEGER NOT NULL, range_length INTEGER NOT NULL,
+                    inserted_length INTEGER NOT NULL, characters INTEGER NOT NULL, source TEXT NOT NULL,
+                    PRIMARY KEY (exam_id, student_no, event_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_edit_timeline
+                    ON edit_events (exam_id, student_no, occurred_at);
+                CREATE TABLE IF NOT EXISTS review_settings (
+                    exam_id TEXT PRIMARY KEY, block_size INTEGER NOT NULL, chars_per_minute INTEGER NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS participants (
                     exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
@@ -120,6 +133,11 @@ def init_db():
                 );
                 CREATE TABLE IF NOT EXISTS exams (
                     exam_id TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS exam_clock (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
+                    extra_seconds INTEGER NOT NULL DEFAULT 0, closed_at TEXT, closed_elapsed REAL,
+                    PRIMARY KEY (exam_id, student_no)
                 );
                 CREATE TABLE IF NOT EXISTS roster (
                     exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
@@ -152,6 +170,10 @@ def init_db():
             conn.execute("BEGIN IMMEDIATE")
             if "pending_close" not in _columns(conn, "exam_session"):
                 conn.execute("ALTER TABLE exam_session ADD COLUMN pending_close INTEGER NOT NULL DEFAULT 0")
+            if "last_running_at" not in _columns(conn, "exam_session"):
+                conn.execute("ALTER TABLE exam_session ADD COLUMN last_running_at TEXT")
+            if "closed_elapsed" not in _columns(conn, "exam_clock"):
+                conn.execute("ALTER TABLE exam_clock ADD COLUMN closed_elapsed REAL")
             if "claimed_at" not in _columns(conn, "grade_jobs"):
                 conn.execute("ALTER TABLE grade_jobs ADD COLUMN claimed_at REAL")
                 conn.execute("ALTER TABLE grade_jobs ADD COLUMN claim_token TEXT")
@@ -231,6 +253,7 @@ def save_exam_session(
     submissions=(),
     changed_at=None,
     pending_close=False,
+    review_thresholds=None,
 ):
     """pool_manager'ın exam state'ini DB'ye yazar."""
     now_str = (changed_at or datetime.now(timezone.utc)).isoformat()
@@ -247,11 +270,15 @@ def save_exam_session(
                 if not count:
                     raise ValueError("Import a student roster before starting the exam")
                 conn.execute("INSERT INTO exams VALUES (?)", (exam_id,))
+                if review_thresholds:
+                    conn.execute("INSERT INTO review_settings VALUES (?, ?, ?)", (
+                        exam_id, review_thresholds["block_size"], review_thresholds["chars_per_minute"],
+                    ))
             conn.execute("""
                 INSERT INTO exam_session
                     (id, exam_id, state, language, exam_data_json,
-                     started_at, paused_at, total_paused_secs, updated_at, pending_close)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     started_at, paused_at, total_paused_secs, updated_at, pending_close, last_running_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     exam_id           = excluded.exam_id,
                     state             = excluded.state,
@@ -261,14 +288,58 @@ def save_exam_session(
                     paused_at         = excluded.paused_at,
                     total_paused_secs = excluded.total_paused_secs,
                     updated_at        = excluded.updated_at,
-                    pending_close     = excluded.pending_close
+                    pending_close     = excluded.pending_close,
+                    last_running_at   = excluded.last_running_at
             """, (
                 exam_id, state, language, exam_data_json,
-                fmt(started_at), fmt(paused_at), total_paused_secs, now_str, pending_close
+                fmt(started_at), fmt(paused_at), total_paused_secs, now_str, pending_close,
+                now_str if state == "running" else None,
             ))
-            conn.executemany("""
-                INSERT OR IGNORE INTO grade_jobs (exam_id, student_no, work) VALUES (?, ?, ?)
-            """, ((exam_id, student, json.dumps(work)) for student, work in submissions))
+            _insert_draft_grades(conn, exam_id, submissions)
+
+
+def _insert_draft_grades(conn, exam_id, submissions):
+    conn.executemany("""
+        INSERT OR IGNORE INTO grade_jobs (exam_id, student_no, work) VALUES (?, ?, ?)
+    """, ((exam_id, student, json.dumps(work)) for student, work in submissions))
+
+
+def queue_draft_grades(exam_id, submissions):
+    with _lock, closing(_get_conn()) as conn, conn:
+        _insert_draft_grades(conn, exam_id, submissions)
+
+
+def mark_exam_running(exam_id, timestamp):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("UPDATE exam_session SET last_running_at = ? WHERE id = 1 AND exam_id = ? AND state = 'running'",
+                     (timestamp.isoformat(), exam_id))
+
+
+def load_exam_clock(exam_id):
+    with _lock, closing(_get_conn()) as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM exam_clock WHERE exam_id = ?", (exam_id,))]
+
+
+def extend_exam_clock(exam_id, student, seconds):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("""
+            INSERT INTO exam_clock (exam_id, student_no, extra_seconds) VALUES (?, ?, ?)
+            ON CONFLICT(exam_id, student_no) DO UPDATE SET extra_seconds = extra_seconds + excluded.extra_seconds
+        """, (exam_id, student or "", seconds))
+        conn.execute("""
+            UPDATE login_sessions SET expires_at = expires_at + ?
+            WHERE exam_id = ? AND (? IS NULL OR actor = ?) AND expires_at > ?
+        """, (seconds, exam_id, student, student, time.time()))
+
+
+def save_student_cutoffs(exam_id, cutoffs):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.executemany("""
+            INSERT INTO exam_clock (exam_id, student_no, closed_at, closed_elapsed) VALUES (?, ?, ?, ?)
+            ON CONFLICT(exam_id, student_no) DO UPDATE SET closed_at = excluded.closed_at,
+                closed_elapsed = excluded.closed_elapsed
+            WHERE exam_clock.closed_at IS NULL
+        """, ((exam_id, student, cutoff.isoformat(), elapsed) for student, (cutoff, elapsed) in cutoffs.items()))
 
 
 def load_exam_session():
@@ -374,7 +445,8 @@ def load_all_students(exam_id) -> list[dict]:
 
 # ── code_snapshots ────────────────────────────────────────────────────────────
 
-def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True, edited_at=None):
+def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True, edited_at=None,
+                   edit_events=()):
     with _lock, closing(_get_conn()) as conn:
         with conn:
             conn.execute("INSERT OR IGNORE INTO participants (exam_id, student_no) VALUES (?, ?)",
@@ -382,6 +454,7 @@ def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_la
             mirrored = _write_snapshots(
                 conn, exam_id, student_no, answers, language, trigger, update_latest, edited_at,
             )
+            _write_edit_events(conn, exam_id, student_no, edit_events)
         for row in mirrored:
             append_history(exam_id, student_no, row)
 
@@ -423,6 +496,59 @@ def record_event(exam_id, student_no, question_id, kind):
             INSERT INTO process_log (exam_id, student_no, question_id, timestamp, kind)
             VALUES (?, ?, ?, ?, ?)
         """, (exam_id, student_no, question_id, timestamp, kind))
+
+
+def _write_edit_events(conn, exam_id, student_no, events):
+    if events:
+        received = datetime.now(timezone.utc).isoformat()
+        conn.executemany("""
+            INSERT OR IGNORE INTO edit_events
+                (exam_id, student_no, event_id, question_id, occurred_at, received_at,
+                 range_offset, range_length, inserted_length, characters, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, ((exam_id, student_no, event_id, question_id, timestamp, received,
+               offset, length, inserted, characters, source)
+              for event_id, question_id, timestamp, offset, length, inserted, characters, source in events))
+
+
+def edit_history(exam_id, student_no):
+    with closing(_get_conn()) as conn:
+        return [dict(row) for row in conn.execute("""
+            SELECT occurred_at AS timestamp, question_id, range_offset, range_length, inserted_length,
+                   characters, source, 'edit' AS kind
+            FROM edit_events WHERE exam_id = ? AND student_no = ? ORDER BY occurred_at, rowid
+        """, (exam_id, student_no))]
+
+
+def review_settings(exam_id):
+    with closing(_get_conn()) as conn:
+        row = conn.execute("SELECT block_size, chars_per_minute FROM review_settings WHERE exam_id = ?",
+                           (exam_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def update_review_settings(exam_id, block_size, rate):
+    with _lock, closing(_get_conn()) as conn, conn:
+        if not conn.execute("SELECT 1 FROM exams WHERE exam_id = ?", (exam_id,)).fetchone():
+            return False
+        conn.execute("""
+            INSERT INTO review_settings VALUES (?, ?, ?)
+            ON CONFLICT(exam_id) DO UPDATE SET block_size = excluded.block_size,
+                chars_per_minute = excluded.chars_per_minute
+        """, (exam_id, block_size, rate))
+        return True
+
+
+def review_roster(exam_id):
+    with closing(_get_conn()) as conn:
+        return [dict(row) for row in conn.execute("""
+            SELECT student_no, first_name, last_name FROM roster WHERE exam_id = ?
+            UNION ALL
+            SELECT p.student_no, '', '' FROM participants p
+            WHERE p.exam_id = ? AND NOT EXISTS (
+                SELECT 1 FROM roster r WHERE r.exam_id = p.exam_id AND r.student_no = p.student_no
+            ) ORDER BY student_no
+        """, (exam_id, exam_id))]
 
 
 def process_history(exam_id, student_no):
@@ -482,7 +608,7 @@ def has_consent(exam_id, student_no):
     return bool(row and row["consent"])
 
 
-def save_submission(exam_id, student_no, work):
+def save_submission(exam_id, student_no, work, *, edit_events=()):
     with _lock, closing(_get_conn()) as conn:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -495,6 +621,7 @@ def save_submission(exam_id, student_no, work):
             mirrored = _write_snapshots(
                 conn, exam_id, student_no, work["answers"], work["language"], "submit", True,
             )
+            _write_edit_events(conn, exam_id, student_no, edit_events)
             drafts = conn.execute("SELECT question_id, code FROM code_snapshots WHERE exam_id = ? AND student_no = ?",
                                   (exam_id, student_no)).fetchall()
             submission = {**work, "answers": {row["question_id"]: row["code"] for row in drafts}}
@@ -684,7 +811,8 @@ def reset_db():
                     paused_at = NULL,
                     total_paused_secs = 0.0,
                     updated_at = '',
-                    pending_close = 0
+                    pending_close = 0,
+                    last_running_at = NULL
                 WHERE id = 1;
             """)
         conn.close()
@@ -697,12 +825,15 @@ def clear_history():
     import shutil
     with _lock, closing(_get_conn()) as conn, conn:
         conn.execute("DELETE FROM process_log")
+        conn.execute("DELETE FROM edit_events")
+        conn.execute("DELETE FROM review_settings")
         conn.execute("DELETE FROM participants")
         conn.execute("DELETE FROM roster")
         conn.execute("DELETE FROM grade_jobs")
         conn.execute("DELETE FROM code_snapshots")
         conn.execute("DELETE FROM students")
         conn.execute("DELETE FROM exams")
+        conn.execute("DELETE FROM exam_clock")
         conn.execute("DELETE FROM login_sessions WHERE exam_id != ''")
         conn.execute("DELETE FROM admin_audit")
     history_base = os.path.join(os.path.dirname(DB_PATH), "history")

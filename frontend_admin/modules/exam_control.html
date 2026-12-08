@@ -54,6 +54,25 @@
                             <button class="btn-exam btn-resume" id="btnResume" data-click="resumeExam" disabled><i class="bi bi-skip-forward-fill"></i> Devam Et</button>
                             <button class="btn-exam btn-end" id="btnEnd" data-click="confirmEndExam" disabled><i class="bi bi-stop-fill"></i> Sınavı Bitir</button>
                         </div>
+                        <form id="timeExtensionForm" class="mt-3" hidden>
+                            <div class="row g-2 align-items-end">
+                                <div class="col">
+                                    <label for="extraMinutes" class="form-label">Ek süre (dakika)</label>
+                                    <input id="extraMinutes" class="form-control form-control-sm" type="number"
+                                           min="1" max="240" step="1" value="5" required>
+                                </div>
+                                <div class="col">
+                                    <label for="extensionStudent" class="form-label">Öğrenci numarası</label>
+                                    <input id="extensionStudent" class="form-control form-control-sm" type="text"
+                                           placeholder="Tüm öğrenciler" minlength="5" maxlength="20"
+                                           pattern="[A-Za-z0-9]{5,20}">
+                                </div>
+                                <div class="col-auto">
+                                    <button id="extendTimeButton" class="btn btn-sm btn-outline-primary" disabled>Süre ekle</button>
+                                </div>
+                            </div>
+                            <div id="extensionStatus" class="small mt-2" role="status"></div>
+                        </form>
                     </div>
                 </div>
                 <!-- Timer row -->

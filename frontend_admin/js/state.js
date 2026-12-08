@@ -17,6 +17,10 @@
             const pause = document.getElementById('btnPause');
             const resume = document.getElementById('btnResume');
             const end = document.getElementById('btnEnd');
+            const extend = document.getElementById('extendTimeButton');
+            const active = examState === 'running' || examState === 'paused';
+            document.getElementById('timeExtensionForm').hidden = !active;
+            extend.disabled = !active || examActionPending;
 
             // Reset all
             [start, pause, resume, end].forEach(b => b.disabled = true);

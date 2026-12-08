@@ -12,8 +12,9 @@ from flask import Blueprint, Response, g, jsonify, redirect, render_template, re
 from .. import timemachine as tm
 from .. import login_store
 from ..execution_pool import pool_manager as exam
-from ..process_review import progsnap_export, review_flags
+from ..process_review import exam_thresholds, progsnap_export, review_flags, review_summary
 from ..sandbox import SandboxUnavailable
+from ..similarity import compare_lines, matching_pairs, submitted_answers
 from ..variants import valid_id
 from .auth_routes import code_hash, session_hash, valid_student_no
 
@@ -24,6 +25,8 @@ AUDITED_ACTIONS = {
     "start_exam": "start", "transition": None, "timemachine_reset": "reset",
     "export_progsnap2": "export_research", "export_grades": "export_grades",
     "revoke_student_session": "revoke_student_session", "revoke_admin_session": "revoke_admin_session",
+    "extend_exam_time": "extend_time",
+    "review_thresholds": "review_thresholds",
 }
 
 
@@ -197,6 +200,25 @@ def transition():
     return jsonify(status=state)
 
 
+@admin_bp.post("/exam/<exam_id>/extend_time")
+def extend_exam_time(exam_id):
+    data = request.get_json(silent=True)
+    if not valid_id(exam_id) or not isinstance(data, dict):
+        return jsonify(error="Geçersiz süre uzatma isteği."), 400
+    student, minutes = data.get("student_no"), data.get("minutes")
+    if (type(minutes) is not int or not 1 <= minutes <= 240
+            or (student is not None and (not isinstance(student, str) or not valid_student_no(student)))):
+        return jsonify(error="1–240 dakika arasında tam sayı ve geçerli bir öğrenci numarası girin."), 400
+    try:
+        extra = exam.extend_time(exam_id, student, minutes * 60)
+    except LookupError as exc:
+        return jsonify(error=str(exc)), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 409
+    g.audit_target = student or "all"
+    return jsonify(extra_seconds=extra, added_seconds=minutes * 60, student_no=student)
+
+
 @admin_bp.get("/exam/status")
 def admin_exam_status():
     return jsonify({
@@ -220,7 +242,59 @@ def playback(exam_id, student_no, question_id=None):
             })
     if question_id is not None:
         return jsonify(frames=grouped.get(question_id, []))
-    return jsonify(questions=grouped, flags=review_flags(records))
+    thresholds = exam_thresholds(exam_id)
+    return jsonify(questions=grouped, thresholds=thresholds,
+                   flags=review_flags(records, tm.edit_history(exam_id, student_no), thresholds))
+
+
+@admin_bp.get("/exam/<exam_id>/review")
+def exam_review(exam_id):
+    if not valid_id(exam_id):
+        return jsonify(error="Geçersiz sınav kimliği."), 400
+    thresholds = exam_thresholds(exam_id)
+    return jsonify(thresholds=thresholds, students=review_summary(exam_id, thresholds))
+
+
+@admin_bp.post("/exam/<exam_id>/review/thresholds")
+def review_thresholds(exam_id):
+    data = request.get_json(silent=True)
+    if not valid_id(exam_id) or not isinstance(data, dict):
+        return jsonify(error="Geçersiz inceleme ayarı."), 400
+    block_size, rate = data.get("block_size"), data.get("chars_per_minute")
+    if (type(block_size) is not int or not 20 <= block_size <= 5000
+            or type(rate) is not int or not 60 <= rate <= 20000):
+        return jsonify(error="Ekleme için 20–5000, dakikadaki karakter sayısı için 60–20000 girin."), 400
+    if not tm.update_review_settings(exam_id, block_size, rate):
+        return jsonify(error="Sınav bulunamadı."), 404
+    g.audit_target = f"{block_size}/{rate}"
+    return jsonify(block_size=block_size, chars_per_minute=rate)
+
+
+@admin_bp.get("/exam/<exam_id>/similarity")
+def exam_similarity(exam_id):
+    question = request.args.get("question")
+    if not valid_id(exam_id) or (question is not None and not valid_id(question)):
+        return jsonify(error="Geçersiz sınav veya soru kimliği."), 400
+    with exam.lock:
+        exam.refresh_state()
+        if exam_id == exam.exam_id and (exam.exam_state != "ended" or exam.pending_close):
+            return jsonify(error="Benzerlik incelemesi son kayıtlar alındıktan sonra açılır."), 409
+    questions = submitted_answers(tm.grading_report(exam_id))
+    if question is None:
+        return jsonify(questions=sorted(questions))
+    if question not in questions:
+        return jsonify(error="Bu soru için teslim edilmiş kod bulunamadı."), 404
+    left, right = request.args.get("left"), request.args.get("right")
+    answers = questions[question]
+    if left is None and right is None:
+        return jsonify(pairs=matching_pairs(answers))
+    offset = request.args.get("offset", "0")
+    if (left == right or left not in answers or right not in answers or len(offset) > 6
+            or not offset.isascii() or not offset.isdecimal()):
+        return jsonify(error="Geçersiz benzerlik karşılaştırması."), 400
+    if answers[left][0] != answers[right][0]:
+        return jsonify(error="Bu cevaplar farklı dillerde yazılmış."), 400
+    return jsonify(compare_lines(answers[left][1], answers[right][1], int(offset)))
 
 
 @admin_bp.post("/exam/<exam_id>/tests")
@@ -262,6 +336,7 @@ def export_grades(exam_id):
     if not valid_id(exam_id):
         return jsonify(error="Invalid exam identifier"), 400
     report = tm.grading_report(exam_id)
+    thresholds = exam_thresholds(exam_id)
     questions = sorted({
         key for row in report
         for key in ({"q" + key for key in row["work"].get("questions", {})}
@@ -274,7 +349,7 @@ def export_grades(exam_id):
         result = row["result"]
         student = row["student_no"]
         scores = {q["question_id"]: q.get("score") for q in result.get("questions", [])}
-        flags = review_flags(tm.process_history(exam_id, student))
+        flags = review_flags(tm.process_history(exam_id, student), tm.edit_history(exam_id, student), thresholds)
         names = [row["first_name"] or "", row["last_name"] or ""]
         safe_names = ["'" + name if name.lstrip().startswith(("=", "+", "-", "@")) else name for name in names]
         writer.writerow([

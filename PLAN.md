@@ -13,6 +13,7 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 ## 2. Recovery and offline use
 
 - Restore saved exam state and timing on startup. Persist state transitions before acknowledging them, keep SQLite WAL, and allow NORMAL and FULL synchronous modes with a 30-second busy timeout.
+- Offer automatic restart pause at the last durable checkpoint and instructor-controlled extensions for the whole class or an individual student. Keep each student's deadline and final-save grace period independent.
 - Save changed answers every 10 seconds, including intentional deletions. Flush at the deadline, on pause, on question switches and when the page is hidden. Keep the current JSONL history usable. An optional verified SQLite backup runs every 60 seconds during an active exam.
 - Build local assets with locked versions of Monaco, Bootstrap and Bootstrap Icons. Keep runtime browser requests same-origin and use system font fallbacks. Document prebuilding images before disconnecting the lab from the internet.
 - Export approved, consenting participants' snapshots as ProgSnap2 archives with keyed pseudonyms and no direct identity or IP fields. Keep research enablement separate from grading. Run format and synthetic-data checks.
@@ -21,6 +22,7 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 
 - Add opt-in question shuffling with stable question IDs and deterministic per-student variants. Use constrained integer ranges and explicit templates for question text, test inputs and expected values. Render the identical variant for preview and final grading after refresh or restart.
 - Record clipboard deterrence and tab/focus events during the exam. Pair these events with server-timestamped snapshots to flag block insertions, typing-rate changes and post-focus jumps in the review interface. Keep signals separate from marks and make the initial 100-character and 400-characters-per-minute thresholds configurable or reviewable.
+- Persist edit lengths and times with autosave. Show review flags and completed focus gaps across the exam, with links to playback. Screen final answers for token fingerprint similarity and allow an instructor to compare the original code side by side.
 - Make final grading idempotent and expose per-question points through authenticated instructor results.
 
 ## 4. Measurement and pilot
@@ -38,6 +40,14 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 
 ## Verification
 
+### Exam timing and process review
+
+- Fifty-five backend tests passed. They cover durable class and student extensions, personal deadline grace and grading while another student continues, preservation of paused time after a restart, deduplicated edit metadata, exam-scoped thresholds, timed review flags and authorized similarity comparisons.
+- Chromium on the Docker Desktop smoke stack verified class and personal extensions, automatic pause and draft recovery after backend recreation, an edit flag linked to playback, and side-by-side comparison of two final submissions.
+- Full Docker smoke exams passed for Python, C++ and C# with research export enabled. The live grader audit also passed.
+- The 40-session edit simulator used 20 calibration and 20 validation sessions. The combined rules detected 10 of 10 simulated assisted sessions with zero alerts for the 10 normal validation sessions. Per-rule validation recall was 0.60 for block insertion, 0.20 for post-focus insertion, 0.40 for writing rate, and 0.10 for clipboard paste. These figures describe synthetic scenarios and need validation on pilot data.
+- Still open are native Linux performance and crash matrices, VM power-cut verification, the full per-language sandbox suite, reference-solution variants and question pools, instructor regrade and retention tooling, the full lab deployment guide and the approved pilot.
+
 ### Docker policy, sessions, performance and recovery
 
 - Forty-nine backend tests passed. New coverage includes the policy allowlist and image pin, administrator and student session revocation, administrator login backoff, review events, CSP, authenticated metrics, concurrent pool refill and shutdown, cold-mode behavior and the preview overflow queue.
@@ -46,7 +56,7 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 - The 90-student Python final grading run on Docker Desktop used three questions per student with ten hidden and two public cases each. All 90 results were correct. From exam close to complete results took 66.9 s, including the save grace. The grading workers took 60.9 s from first start to final completion. The runtime pool supplied 226 of 270 containers. On the same three-question fixture for one student, serial single-case grading took 19.17 s and batched grading took 1.53 s, excluding the save grace. The full serial comparison remains open.
 - In one four-client Python warm-batch round all four previews succeeded and all four runtime containers came from the ready pool. A reduced factorial smoke ran one Python client for one round per strategy, recorded per-container CPU and memory, and observed two fresh containers with zero pool hits in cold mode. The factorial script defaults to all 36 cells on an isolated stack.
 - In one SIGKILL trial per SQLite mode, two out of two sessions and acknowledged drafts recovered in both NORMAL and FULL. From kill initiation to HTTP health, recovery was 3.14 s and 3.08 s respectively on Docker Desktop.
-- Pending lab runs include gVisor, the 36-cell performance study, the 30-trial-per-mode SIGKILL study, VM power-cut tests and the full adversarial student suite per language. Instructor time controls and automatic restart pause, edit-level review and similarity, reference-solution variants, question pools, regrade and retention remain open. The local `report.md` copy was empty.
+- The local `report.md` copy was empty. Native Linux verification remained open.
 
 ### Final-draft implementation
 

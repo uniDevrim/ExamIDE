@@ -188,26 +188,49 @@
             }
         }
 
-        function renderPlaybackFlags(flags) {
+        function playbackFlagLabel(kind) {
             const labels = {
                 block_insertion: 'Ani kod ekleme', writing_rate: 'Yüksek yazma hızı',
                 post_focus_insertion: 'Odak dönüşü sonrası kod ekleme', focus_gap: 'Odak kaybı',
                 paste: 'Yapıştırma girişimi', cut: 'Kesme girişimi', copy: 'Kopyalama girişimi',
                 reference: 'Sınav kaynağı açıldı', concurrent_login: 'Yeni giriş eski oturumu kapattı',
-                ip_change: 'IP adresi değişti'
+                ip_change: 'IP adresi değişti', drop: 'Sürükle ve bırak girişimi',
+                contextmenu: 'Sağ tık menüsü girişimi', fullscreen_enter: 'Tam ekran açıldı',
+                fullscreen_exit: 'Tam ekrandan çıkıldı', window_small: 'Pencere küçüldü', idle: 'Uzun süre işlem yapılmadı'
             };
+            return labels[kind] || kind;
+        }
+
+        function renderPlaybackFlags(flags) {
             const list = document.getElementById('playbackFlags');
             list.replaceChildren();
             for (const flag of flags) {
                 const item = document.createElement('li');
                 const detail = flag.seconds !== undefined ? flag.seconds + ' sn' :
                     flag.characters !== undefined ? flag.characters + ' karakter' : '';
-                item.textContent = [
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-sm btn-link p-0';
+                button.textContent = [
                     new Date(flag.timestamp).toLocaleTimeString('tr-TR'),
-                    flag.question_id, labels[flag.kind], detail
+                    flag.question_id, playbackFlagLabel(flag.kind), detail
                 ].filter(Boolean).join(' · ');
+                button.addEventListener('click', () => seekPlaybackFlag(flag));
+                item.append(button);
                 list.append(item);
             }
+        }
+
+        function seekPlaybackFlag(flag) {
+            document.getElementById('playbackReviewFlags').open = true;
+            if (_pbHistoryData[flag.question_id]?.length) _pbActiveQuestion = flag.question_id;
+            _pbRenderTabs();
+            _pbSetHistoryMode(false);
+            if (!_pbHistoryFrames.length) return;
+            const timestamp = Date.parse(flag.timestamp);
+            const index = _pbHistoryFrames.findIndex(frame => Date.parse(frame.timestamp) >= timestamp);
+            document.getElementById('playbackSlider').value = index < 0 ? _pbHistoryFrames.length - 1 : index;
+            onSliderInput();
         }
 
         function _pbShowHistoryForQuestion(preserveCurrentFrame = false) {
@@ -247,6 +270,7 @@
             document.getElementById('playbackStatus').textContent =
                 `${_pbStudentName} · Geçmiş · ${_pbHistoryFrames.length} kayıt`;
         }
+        document.getElementById('playbackSlider').addEventListener('input', onSliderInput);
 
         // ── Mode switching ────────────────────────────────────────────
 
@@ -259,12 +283,13 @@
             _pbShowLiveCode();
         }
 
-        function _pbSetHistoryMode() {
+        function _pbSetHistoryMode(refresh = true) {
             _pbHistoryMode = true;
             document.getElementById('playbackSliderRow').style.display = 'flex';
             document.getElementById('btnModeHistory').classList.add('active');
             document.getElementById('btnModeLive').classList.remove('active');
-            _pbFetchHistory(false);
+            if (refresh) _pbFetchHistory(false);
+            else _pbShowHistoryForQuestion(false);
         }
 
         /* Auto-play for history mode (post-exam review) */

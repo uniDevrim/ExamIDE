@@ -1,0 +1,31 @@
+<details id="similarityPanel" class="accordion-panel open">
+    <summary class="accordion-header">
+        <div class="accordion-title"><i class="bi bi-files"></i> Kod Benzerliği</div>
+    </summary>
+    <div class="accordion-body">
+        <div class="d-flex align-items-center gap-2 mb-3">
+            <label for="similarityQuestion">Soru</label>
+            <select id="similarityQuestion" class="form-select form-select-sm w-auto"></select>
+            <button id="refreshSimilarity" class="btn btn-sm btn-outline-secondary" type="button">Yenile</button>
+        </div>
+        <p id="similarityStatus" class="small" role="status"></p>
+        <div class="table-responsive">
+            <table class="table">
+                <thead><tr><th>Öğrenci çifti</th><th>Benzerlik</th><th>Ortak parmak izi</th><th>Kod</th></tr></thead>
+                <tbody id="similarityPairs"></tbody>
+            </table>
+        </div>
+        <section id="similarityDiff" hidden>
+            <div class="d-flex align-items-center gap-2 mb-2">
+                <button id="diffPrevious" class="btn btn-sm btn-outline-secondary" type="button">Önceki satırlar</button>
+                <button id="diffNext" class="btn btn-sm btn-outline-secondary" type="button">Sonraki satırlar</button>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm" style="table-layout: fixed">
+                    <thead><tr><th id="diffLeft"></th><th id="diffRight"></th></tr></thead>
+                    <tbody id="diffRows"></tbody>
+                </table>
+            </div>
+        </section>
+    </div>
+</details>

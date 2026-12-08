@@ -11,7 +11,13 @@ let hydrated = false;
 let restoring = false;
 let writes = Promise.resolve();
 const pendingDrafts = new Map();
+const pendingEdits = new Map();
+const EDIT_BATCH_LIMIT = 128;
+const EDIT_BUFFER_LIMIT = 512;
+const editStream = crypto.getRandomValues(new Uint32Array(2)).join('-');
+let editSequence = 0;
 const warnedMinutes = new Set();
+let lastExtraSeconds = 0;
 let serverClockOffset = 0;
 let activeDeadline = null;
 let rulesRead = false;
@@ -72,6 +78,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     const rules = document.getElementById('examRulesDialog');
     document.getElementById('openExamRules').addEventListener('click', () => rules.showModal());
+    const fullscreen = document.getElementById('examFullscreen');
+    fullscreen.hidden = !document.fullscreenEnabled;
+    fullscreen.addEventListener('click', () => {
+        const change = document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+        change.catch(() => showToast('Tam ekran açılamadı.', 'error'));
+    });
+    document.addEventListener('fullscreenchange', () => {
+        fullscreen.textContent = document.fullscreenElement ? 'Tam ekrandan çık' : 'Tam ekran';
+        if (document.fullscreenElement && rules.open) return;
+        reportProcessEvent(document.fullscreenElement ? 'fullscreen_enter' : 'fullscreen_exit');
+    });
     rules.addEventListener('cancel', event => {
         if (!rulesRead) event.preventDefault();
     });
@@ -84,6 +101,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // The acknowledgement is still valid for this page.
         }
         updateExamControls();
+        if (document.fullscreenElement) reportProcessEvent('fullscreen_enter');
     });
 
     // Sistem tema değişikliğini dinle (kullanıcı OS'tan geçiş yaparsa)
@@ -126,6 +144,33 @@ document.addEventListener('DOMContentLoaded', () => {
             reportProcessEvent(action);
         }, true);
     }
+    for (const kind of ['drop', 'contextmenu']) {
+        editor.addEventListener(kind, event => {
+            if (!canEdit()) return;
+            event.preventDefault();
+            reportProcessEvent(kind);
+        }, true);
+    }
+    let smallWindow = false;
+    window.addEventListener('resize', () => {
+        const small = innerWidth < 900 || innerHeight < 600;
+        if (small && !smallWindow) reportProcessEvent('window_small');
+        smallWindow = small;
+    });
+    let lastInput = Date.now();
+    let idleReported = false;
+    for (const action of ['keydown', 'pointerdown']) {
+        document.addEventListener(action, () => {
+            lastInput = Date.now();
+            idleReported = false;
+        });
+    }
+    setInterval(() => {
+        if (!idleReported && canEdit() && !document.hidden && Date.now() - lastInput >= 120000) {
+            idleReported = true;
+            reportProcessEvent('idle');
+        }
+    }, 15000);
 
     const consent = document.getElementById('researchConsent');
     consent.addEventListener('change', async () => {
@@ -164,6 +209,8 @@ function initMonacoEditor() {
             fontFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
             fontLigatures: true,
             minimap: { enabled: false },
+            dragAndDrop: false,
+            contextmenu: false,
             scrollBeyondLastLine: false,
             automaticLayout: true,
             tabSize: 4,
@@ -186,7 +233,15 @@ function initMonacoEditor() {
             }
         });
 
+        let latestEdits = [];
+        monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyV, () => {
+            if (canEdit()) {
+                showToast('Sınav sırasında pano kullanımı engellenmiştir.', 'error');
+                reportProcessEvent('paste');
+            }
+        }, 'editorTextFocus');
         monacoEditor.onDidChangeModelContent(event => {
+            latestEdits = [];
             if (event.isFlush || !canEdit()) return;
             const id = questions[currentQuestion].id;
             const lastEdit = pendingDrafts.get(id)?.edited_at || 0;
@@ -194,7 +249,29 @@ function initMonacoEditor() {
             const code = monacoEditor.getValue();
             userCode[id + '_' + currentLanguage] = code;
             pendingDrafts.set(id, { question_id: 'q' + id, code, edited_at: editedAt });
-            persistDrafts();
+            const source = event.isUndoing ? 'undo' : event.isRedoing ? 'redo' : 'input';
+            for (const change of event.changes) {
+                const editId = editStream + '-' + (++editSequence);
+                const entry = {
+                    id: editId, question_id: 'q' + id, timestamp: editedAt, source,
+                    range_offset: change.rangeOffset, range_length: change.rangeLength,
+                    inserted_length: change.text.length,
+                    characters: Array.from(change.text.replace(/\s/gu, '')).length,
+                };
+                pendingEdits.set(editId, entry);
+                latestEdits.push(entry);
+                if (pendingEdits.size > EDIT_BUFFER_LIMIT) pendingEdits.delete(pendingEdits.keys().next().value);
+            }
+            const observed = latestEdits;
+            queueMicrotask(() => {
+                if (latestEdits === observed) latestEdits = [];
+                persistDrafts();
+            });
+        });
+        monacoEditor.onDidType(text => {
+            for (const event of latestEdits) {
+                if (event.source === 'input' && event.inserted_length <= text.length + 2) event.source = 'type';
+            }
         });
         // Sadece sorular yüklüyse ilk soruyu göster (aksi halde _loadQuestionsFromApi halledecek)
         if (q) {
@@ -754,17 +831,21 @@ async function confirmFinishExam() {
         const code = userCode[q.id + '_' + currentLanguage];
         return code === undefined ? [] : [{ question_id: 'q' + q.id, code }];
     });
+    flushDrafts();
     submittingExamId = examId;
     updateExamControls();
     bootstrap.Modal.getInstance(document.getElementById('finishModal'))?.hide();
     try {
         await writes;
-        const response = await postJson('/api/client/submit', { exam_id: examId, questions: answers });
+        const response = await postJson('/api/client/submit', {
+            exam_id: examId, questions: answers, edit_events: [...pendingEdits.values()].slice(0, EDIT_BATCH_LIMIT),
+        });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Teslim başarısız.');
         if (examId === currentExamId) {
             submitted = true;
             pendingDrafts.clear();
+            pendingEdits.clear();
             persistDrafts();
             document.getElementById('draftSaveError').hidden = true;
             document.getElementById('overlayEnded').classList.add('active');
@@ -867,7 +948,9 @@ function handleExamStatus(status) {
         writes = Promise.resolve();
         userCode = {};
         pendingDrafts.clear();
+        pendingEdits.clear();
         warnedMinutes.clear();
+        lastExtraSeconds = 0;
         rulesRead = false;
         try {
             rulesRead = sessionStorage.getItem(draftStorageKey() + '.rules') === 'read';
@@ -883,6 +966,13 @@ function handleExamStatus(status) {
         flushDrafts(true);
     }
     _lastExamState = status.state;
+    const extraSeconds = status.extra_seconds || 0;
+    if (hydrated && extraSeconds > lastExtraSeconds && !submitted && status.state !== 'ended') {
+        const minutes = (extraSeconds - lastExtraSeconds) / 60;
+        warnedMinutes.clear();
+        showToast(`Sınav sürenize ${minutes} dakika eklendi.`, 'success');
+    }
+    lastExtraSeconds = extraSeconds;
     activeDeadline = status.state === 'running'
         ? status.deadline ?? Date.now() / 1000 + serverClockOffset + status.remaining_seconds
         : null;
@@ -898,6 +988,7 @@ function handleExamStatus(status) {
     }
     if (submitted || (status.state === 'ended' && !status.pending_close)) {
         pendingDrafts.clear();
+        pendingEdits.clear();
         persistDrafts();
     } else if (hydrated && status.pending_close) {
         flushDrafts(true);
@@ -908,7 +999,7 @@ function handleExamStatus(status) {
     document.getElementById('overlayEnded').classList.toggle('active', status.state === 'ended' || submitted);
     document.getElementById('researchConsentRow').hidden = !status.research_opt_in;
     document.getElementById('integrityDisclosure').textContent =
-        status.integrity_disclosure || 'Sınav güvenliği için kod geçmişi, odak ve pano olayları ile IP adresiniz kaydedilir. İnceleme işaretleri öğretim elemanı tarafından değerlendirilir.';
+        status.integrity_disclosure || 'Sınav güvenliği için kod geçmişi, düzenleme ölçümleri, odak, pano ve pencere olayları ile IP adresiniz kaydedilir. İnceleme işaretleri öğretim elemanı tarafından değerlendirilir.';
     document.getElementById('researchDisclosure').textContent =
         status.research_disclosure || 'Araştırmaya katılım gönüllüdür ve notunuzu etkilemez. Veriler dışa aktarılana kadar tercihinizi değiştirebilirsiniz.';
     const consent = document.getElementById('researchConsent');
@@ -1080,40 +1171,41 @@ function draftStorageKey() {
 function persistDrafts() {
     try {
         const key = draftStorageKey();
-        if (pendingDrafts.size) localStorage.setItem(key, JSON.stringify([...pendingDrafts.values()]));
+        if (pendingDrafts.size || pendingEdits.size) localStorage.setItem(key, JSON.stringify({
+            answers: [...pendingDrafts.values()], edits: [...pendingEdits.values()],
+        }));
         else localStorage.removeItem(key);
     } catch {
         // Saving to the server still works when browser storage is unavailable.
     }
 }
 
-function acknowledgeDrafts(answers) {
+function acknowledgeDrafts(answers, edits = []) {
     for (const answer of answers) {
         const id = answer.question_id.slice(1);
         if (pendingDrafts.get(id)?.edited_at === answer.edited_at) pendingDrafts.delete(id);
     }
+    for (const edit of edits) pendingEdits.delete(edit.id);
     persistDrafts();
 }
 
 function flushDrafts(urgent = false) {
-    if (!hydrated || !pendingDrafts.size || submitted) return;
+    if (!hydrated || (!pendingDrafts.size && !pendingEdits.size) || submitted) return;
     const examId = currentExamId;
     const answers = [...pendingDrafts.values()];
     const send = async () => {
         if (examId !== currentExamId || submitted) return;
-        const save = async (batch, keepalive) => {
-            const response = await postJson('/api/client/save_code', { exam_id: examId, answers: batch }, keepalive);
-            if (!response.ok) throw new Error('Kaydedilemedi');
-            if (examId === currentExamId) acknowledgeDrafts(batch);
-        };
+        const edits = [...pendingEdits.values()].slice(0, EDIT_BATCH_LIMIT);
+        if (!answers.length && !edits.length) return;
+        const body = { exam_id: examId, answers, edit_events: edits };
         try {
-            const size = new TextEncoder().encode(JSON.stringify({ exam_id: examId, answers })).length;
-            if (urgent && size > 60 * 1024) {
-                await save(answers, false);
-            } else {
-                await save(answers, urgent);
+            const size = new TextEncoder().encode(JSON.stringify(body)).length;
+            const response = await postJson('/api/client/save_code', body, urgent && size <= 60 * 1024);
+            if (!response.ok) throw new Error('Kaydedilemedi');
+            if (examId === currentExamId) {
+                acknowledgeDrafts(answers, edits);
+                document.getElementById('draftSaveError').hidden = true;
             }
-            if (examId === currentExamId) document.getElementById('draftSaveError').hidden = true;
         } catch {
             if (examId === currentExamId) document.getElementById('draftSaveError').hidden = false;
         }
@@ -1135,13 +1227,17 @@ async function restoreCodesFromTimeMachine() {
             userCode[id + '_' + (snapshot.lang || currentLanguage)] = snapshot.code;
         }
         try {
-            const drafts = JSON.parse(localStorage.getItem(draftStorageKey()) || '[]');
+            const stored = JSON.parse(localStorage.getItem(draftStorageKey()) || '[]');
+            const drafts = Array.isArray(stored) ? stored : stored.answers || [];
             for (const draft of drafts) {
                 const id = draft.question_id.slice(1);
                 if (!questions.some(q => q.id === id) || typeof draft.code !== 'string'
                     || !Number.isFinite(draft.edited_at) || draft.edited_at <= (saved[draft.question_id]?.edited_at || 0)) continue;
                 pendingDrafts.set(id, draft);
                 userCode[id + '_' + currentLanguage] = draft.code;
+            }
+            for (const entry of (stored.edits || []).slice(-EDIT_BUFFER_LIMIT)) {
+                if (typeof entry?.id === 'string') pendingEdits.set(entry.id, entry);
             }
             persistDrafts();
         } catch {

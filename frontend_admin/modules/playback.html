@@ -31,7 +31,7 @@
                 </div>
 
                 <!-- Question Tabs -->
-                <details class="mb-2">
+                <details class="mb-2" id="playbackReviewFlags">
                     <summary>İnceleme olayları</summary>
                     <ul id="playbackFlags" class="mb-0"></ul>
                 </details>
@@ -43,7 +43,7 @@
                     <button id="btnPlayPause" class="btn btn-sm btn-primary" data-click="togglePlayback" style="min-width:75px;">
                         <i class="bi bi-play-fill" id="playIcon"></i> Oynat
                     </button>
-                    <input type="range" id="playbackSlider" class="form-range" min="0" max="0" value="0" style="flex:1;" oninput="onSliderInput()">
+                    <input type="range" id="playbackSlider" class="form-range" min="0" max="0" value="0" style="flex:1;">
                     <span id="playbackTime" style="font-family: monospace; font-size: 0.78rem; min-width: 140px; text-align: right; color:var(--text-secondary);"></span>
                 </div>
 

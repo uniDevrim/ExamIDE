@@ -4,46 +4,56 @@ import json
 import random
 from datetime import datetime, timedelta, timezone
 
-from backend.process_review import review_flags
-
-ALERTS = {"block_insertion", "writing_rate", "post_focus_insertion", "paste"}
+from backend.process_review import REVIEW_SIGNALS, default_thresholds, review_flags
 
 
-def timeline(rng, simulated_help):
+def timeline(rng, scenario):
     starting = datetime(2026, 1, 1, tzinfo=timezone.utc)
     records = []
-    text = ""
+    edits = []
     elapsed = 0
+    offset = 0
 
-    def event(kind, code=None):
-        records.append({"kind": kind, "code": code, "question_id": "q1",
-                        "timestamp": (starting + timedelta(seconds=elapsed)).isoformat()})
+    def timestamp():
+        return (starting + timedelta(seconds=elapsed)).isoformat()
 
-    event("autosave", text)
-    outlier = rng.randrange(5)
-    for interval in range(1, 9):
-        elapsed += 10
-        if interval == 4 and outlier == 0:
+    def event(kind):
+        records.append({"kind": kind, "question_id": "q1", "timestamp": timestamp()})
+
+    def edit(characters, source, replaced=0):
+        nonlocal offset
+        edits.append({
+            "kind": "edit", "timestamp": timestamp(), "question_id": "q1", "source": source,
+            "range_offset": max(0, offset - replaced), "range_length": replaced,
+            "inserted_length": characters, "characters": characters,
+        })
+        offset += characters - replaced
+
+    for interval in range(16):
+        rapid = scenario == "retyping" and 5 <= interval <= 13
+        elapsed += rng.uniform(0.7, 1.8) if rapid else rng.uniform(3, 7)
+        if interval == 7 and scenario == "focus_then_paste":
             event("focus_lost")
             elapsed += rng.randint(2, 8)
             event("focus_returned")
-        if interval == 5 and simulated_help and outlier == 1:
-            event("paste")
-        growth = rng.randint(5, 24)
-        if interval == 5:
-            if simulated_help:
-                growth = rng.randint(15, 45) if outlier == 2 else rng.randint(100, 220)
-            elif outlier == 3:
-                growth = rng.randint(65, 120)
-        text += "x" * growth
-        event("autosave", text)
-    return records
+        if interval == 7 and scenario in {"paste", "focus_then_paste"}:
+            if scenario == "paste" and rng.random() < 0.30:
+                event("paste")
+            growth = rng.randint(70, 210)
+            edit(growth, "input", replaced=min(growth, offset))
+        elif interval == 8 and scenario == "normal" and rng.random() < 0.30:
+            edit(rng.randint(80, 140), "suggestion")
+        else:
+            edit(rng.randint(9, 17) if rapid else rng.randint(2, 9), "type")
+    return records, edits
 
 
-def evaluate(scenarios):
+def evaluate(scenarios, thresholds, rule=None):
     true_positive = false_positive = false_negative = 0
-    for expected, records in scenarios:
-        flagged = any(row["kind"] in ALERTS for row in review_flags(records))
+    for scenario, records, edits in scenarios:
+        expected = scenario != "normal"
+        signals = {row["kind"] for row in review_flags(records, edits, thresholds)}
+        flagged = rule in signals if rule else bool(signals & REVIEW_SIGNALS)
         true_positive += expected and flagged
         false_positive += not expected and flagged
         false_negative += expected and not flagged
@@ -57,6 +67,16 @@ def evaluate(scenarios):
 
 if __name__ == "__main__":
     rng = random.Random(2026)
-    calibration = [(label, timeline(rng, label)) for label in (False, True) for _ in range(10)]
-    validation = [(label, timeline(rng, label)) for label in (False, True) for _ in range(10)]
-    print(json.dumps({"calibration": evaluate(calibration), "validation": evaluate(validation)}, indent=2))
+    scenarios = ["normal"] * 10 + ["paste"] * 4 + ["focus_then_paste"] * 3 + ["retyping"] * 3
+    calibration, validation = [[(scenario, *timeline(rng, scenario)) for scenario in scenarios] for _ in range(2)]
+    defaults = default_thresholds()
+    candidates = [defaults, *({"block_size": block, "chars_per_minute": rate}
+                              for block in (80, 100, 120) for rate in (320, 400, 480))]
+    selected = max(candidates, key=lambda thresholds: evaluate(calibration, thresholds)["f1"])
+
+    def report(sessions):
+        return {"combined": evaluate(sessions, selected),
+                "by_rule": {rule: evaluate(sessions, selected, rule) for rule in sorted(REVIEW_SIGNALS)}}
+
+    print(json.dumps({"thresholds": selected, "calibration": report(calibration),
+                      "validation": report(validation)}, indent=2))

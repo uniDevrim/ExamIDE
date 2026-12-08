@@ -15,9 +15,12 @@ from . import timemachine as tm
 from .driver_generator import generate_starter_code
 from .grader_transport import configured_sandbox
 from .preview_queue import PreviewQueue
+from .process_review import default_thresholds
 from .sandbox import DEFAULT_RUN_MEMORY
 from .variants import (InvalidQuestion, duration_seconds, public_cases, questions_for, validate_exam,
                        validate_question, validate_question_metadata)
+
+CLOCK_CHECKPOINT_SECONDS = 2
 
 
 class ExamManager:
@@ -36,6 +39,12 @@ class ExamManager:
         self.exam_paused_at = None
         self.exam_ended_at = None
         self.exam_total_paused_secs = 0.0
+        self.extra_seconds = {}
+        self.student_cutoffs = {}
+        self.student_final_elapsed = {}
+        self.queued_cutoffs = set()
+        self.last_running_at = None
+        self.auto_pause_on_restart = os.getenv("EXAMIDE_AUTO_PAUSE_ON_RESTART") == "1"
         self.pending_close = False
         self.save_grace = max(0, min(60, int(os.getenv("EXAMIDE_SAVE_GRACE_SECONDS", "15"))))
         self.question_cache = {}
@@ -49,6 +58,11 @@ class ExamManager:
         with self.lock:
             tm.init_db()
             self.restore()
+            if self.auto_pause_on_restart and self.exam_state == "running" and self.remaining_seconds() >= 0:
+                checkpoint = self.last_running_at or datetime.now(timezone.utc)
+                if checkpoint and checkpoint < self.deadline():
+                    self.capture_student_cutoffs(checkpoint)
+                    self.set_exam_state("paused", changed_at=checkpoint)
 
     def launch_workers(self):
         with self.lock:
@@ -94,6 +108,14 @@ class ExamManager:
             self.exam_ended_at = datetime.fromisoformat(ended) if ended else None
             self.exam_total_paused_secs = saved.get("total_paused_secs", 0)
             self.pending_close = bool(saved.get("pending_close"))
+            self.last_running_at = datetime.fromisoformat(saved["last_running_at"]) if saved.get("last_running_at") else None
+            clock_rows = tm.load_exam_clock(self.exam_id) if saved else []
+            self.extra_seconds = {row["student_no"]: row["extra_seconds"] for row in clock_rows if row["extra_seconds"]}
+            self.student_cutoffs = {row["student_no"]: datetime.fromisoformat(row["closed_at"])
+                                    for row in clock_rows if row["closed_at"]}
+            self.student_final_elapsed = {row["student_no"]: row["closed_elapsed"]
+                                          for row in clock_rows if row["closed_elapsed"] is not None}
+            self.queued_cutoffs.clear()
             self.question_cache.clear()
             self.status_question_cache.clear()
             self.students = {row["student_no"]: {
@@ -155,7 +177,8 @@ class ExamManager:
             now = datetime.now(timezone.utc)
             try:
                 tm.save_exam_session(exam["exam_id"], "running", language, json.dumps(exam),
-                                     now, None, 0, new_exam=True, changed_at=now)
+                                     now, None, 0, new_exam=True, changed_at=now,
+                                     review_thresholds=default_thresholds())
             except sqlite3.IntegrityError as exc:
                 raise ValueError("Use a new exam ID for each sitting") from exc
             self.exam_state = "running"
@@ -165,6 +188,11 @@ class ExamManager:
             self.exam_paused_at = None
             self.exam_ended_at = None
             self.exam_total_paused_secs = 0
+            self.extra_seconds.clear()
+            self.student_cutoffs.clear()
+            self.student_final_elapsed.clear()
+            self.queued_cutoffs.clear()
+            self.last_running_at = now
             self.students.clear()
             self.question_cache.clear()
             self.status_question_cache.clear()
@@ -196,18 +224,90 @@ class ExamManager:
             self.exam_ended_at = now if state == "ended" else None
             self.exam_total_paused_secs = total_paused
             self.pending_close = pending_close
+            self.last_running_at = now if state == "running" else None
             self.finalize_close(datetime.now(timezone.utc))
 
-    def finalize_close(self, now):
-        if not self.pending_close or now < self.exam_ended_at + timedelta(seconds=self.save_grace):
+    def extend_time(self, exam_id, student, seconds):
+        with self.lock:
+            self.refresh_state()
+            if exam_id != self.exam_id or self.exam_state not in {"running", "paused"}:
+                raise ValueError("Etkin sınav oturumu değişti veya kapandı.")
+            if student is not None:
+                if not tm.roster_student(exam_id, student):
+                    raise LookupError("Öğrenci sınav listesinde bulunamadı.")
+                if self.student_state(student) == "ended" or tm.grade_result(exam_id, student) is not None:
+                    raise ValueError("Öğrencinin süresi doldu veya cevapları teslim edildi.")
+            key = student or ""
+            totals = {**self.extra_seconds, key: self.extra_seconds.get(key, 0) + seconds}
+            latest_budget = duration_seconds(self.exam_data["time"]) + totals.get("", 0) + max(
+                (amount for target, amount in totals.items() if target), default=0,
+            )
+            if latest_budget > 86400:
+                raise ValueError("Toplam sınav süresi 24 saati aşamaz.")
+            tm.extend_exam_clock(self.exam_id, student, seconds)
+            self.extra_seconds = totals
+            return totals[key]
+
+    def budget(self, student=None):
+        if student is None:
+            individual = max((seconds for target, seconds in self.extra_seconds.items() if target), default=0)
+        else:
+            individual = self.extra_seconds.get(student, 0) if student else 0
+        return duration_seconds(self.exam_data["time"]) + self.extra_seconds.get("", 0) + individual
+
+    def student_state(self, student):
+        if student is not None and self.exam_state in {"running", "paused"} and (
+            student in self.student_cutoffs or self.remaining_seconds(student) == 0
+        ):
+            return "ended"
+        return self.exam_state
+
+    def save_cutoff(self, student):
+        if student in self.student_cutoffs:
+            return self.student_cutoffs[student]
+        cutoff = self.exam_paused_at or (self.exam_ended_at if self.pending_close else None)
+        return min(cutoff, self.deadline(student)) if cutoff and self.remaining_seconds(student) >= 0 else cutoff
+
+    def capture_student_cutoffs(self, now):
+        if not any(target for target in self.extra_seconds):
             return
+        standard_deadline = self.deadline("")
+        if now < standard_deadline:
+            return
+        latest = self.deadline()
+        cutoffs = {}
+        for student in self.students:
+            if student not in self.student_cutoffs:
+                deadline = standard_deadline + timedelta(seconds=self.extra_seconds.get(student, 0))
+                if deadline < latest and deadline <= now:
+                    cutoffs[student] = (deadline, self.budget(student))
+        if cutoffs:
+            tm.save_student_cutoffs(self.exam_id, cutoffs)
+            for student, (deadline, elapsed) in cutoffs.items():
+                self.student_cutoffs[student] = deadline
+                self.student_final_elapsed[student] = elapsed
+
+    def draft_submissions(self, students):
         submissions = []
-        for student in tm.participants(self.exam_id):
+        for student in students:
             if tm.grade_result(self.exam_id, student) is None:
                 snapshots = tm.load_student_codes(student, self.exam_id)
                 submissions.append((student, self.grade_work(
                     student, {key: value["code"] for key, value in snapshots.items()},
                 )))
+        return submissions
+
+    def finalize_student_cutoffs(self, now):
+        ready = {student for student, cutoff in self.student_cutoffs.items()
+                 if student not in self.queued_cutoffs and now >= cutoff + timedelta(seconds=self.save_grace)}
+        if ready:
+            tm.queue_draft_grades(self.exam_id, self.draft_submissions(sorted(ready)))
+            self.queued_cutoffs.update(ready)
+
+    def finalize_close(self, now):
+        if not self.pending_close or now < self.exam_ended_at + timedelta(seconds=self.save_grace):
+            return
+        submissions = self.draft_submissions(tm.participants(self.exam_id))
         tm.save_exam_session(
             self.exam_id, "ended", self.active_language, json.dumps(self.exam_data),
             self.exam_started_at, None, self.exam_total_paused_secs, submissions=submissions,
@@ -215,37 +315,48 @@ class ExamManager:
         )
         self.pending_close = False
 
-    def elapsed_seconds(self):
+    def elapsed_seconds(self, student=None):
+        if student in self.student_final_elapsed:
+            return self.student_final_elapsed[student]
         if not self.exam_started_at:
             return 0
-        stop_at = self.exam_ended_at or self.exam_paused_at or datetime.now(timezone.utc)
+        stop_at = self.student_cutoffs.get(student) or self.exam_ended_at or self.exam_paused_at or datetime.now(timezone.utc)
         elapsed = (stop_at - self.exam_started_at).total_seconds() - self.exam_total_paused_secs
         try:
-            return min(duration_seconds(self.exam_data["time"]), max(0, elapsed))
+            return min(self.budget(student), max(0, elapsed))
         except (ValueError, KeyError):
             return 0
 
-    def remaining_seconds(self):
+    def remaining_seconds(self, student=None):
         if not self.exam_started_at:
             return -1
-        if self.exam_state == "ended":
+        if self.exam_state == "ended" or student in self.student_cutoffs:
             return 0
         try:
-            total = duration_seconds(self.exam_data["time"])
+            total = self.budget(student)
         except (ValueError, KeyError):
             return -1
-        return max(0, total - self.elapsed_seconds())
+        return max(0, total - self.elapsed_seconds(student))
 
-    def deadline(self):
+    def deadline(self, student=None):
         return self.exam_started_at + timedelta(
-            seconds=duration_seconds(self.exam_data["time"]) + self.exam_total_paused_secs,
+            seconds=self.budget(student) + self.exam_total_paused_secs,
         )
 
     def refresh_state(self):
         with self.lock:
             now = datetime.now(timezone.utc)
-            if self.exam_state == "running" and self.remaining_seconds() == 0:
-                self.set_exam_state("ended", changed_at=self.deadline())
+            if self.exam_state == "running" and self.remaining_seconds() >= 0:
+                self.capture_student_cutoffs(now)
+                deadline = self.deadline()
+                if now >= deadline:
+                    self.set_exam_state("ended", changed_at=deadline)
+                elif self.auto_pause_on_restart and (
+                    not self.last_running_at or (now - self.last_running_at).total_seconds() >= CLOCK_CHECKPOINT_SECONDS
+                ):
+                    tm.mark_exam_running(self.exam_id, now)
+                    self.last_running_at = now
+            self.finalize_student_cutoffs(now)
             self.finalize_close(now)
 
     def student_questions(self, student):
@@ -303,22 +414,30 @@ class ExamManager:
             if exam:
                 meta.update(exam_id=self.exam_id, language=self.active_language)
             research = bool(exam.get("research_opt_in") and len(os.getenv("EXAMIDE_RESEARCH_KEY", "")) >= 32)
-            remaining = self.remaining_seconds()
+            remaining = self.remaining_seconds(student)
+            state = self.student_state(student)
+            save_cutoff = self.save_cutoff(student)
+            submitted = student is not None and tm.grade_result(self.exam_id, student) is not None
+            now = datetime.now(timezone.utc)
             return {
-                "state": self.exam_state, "remaining_seconds": remaining,
-                "elapsed_seconds": self.elapsed_seconds(),
+                "state": state, "remaining_seconds": remaining,
+                "elapsed_seconds": self.elapsed_seconds(student),
                 "started_at": self.exam_started_at.isoformat() if self.exam_started_at else None,
                 "exam": meta,
-                "server_time": datetime.now(timezone.utc).timestamp(),
-                "deadline": self.deadline().timestamp() if self.exam_state == "running" and remaining >= 0 else None,
-                "pending_close": self.pending_close,
+                "server_time": now.timestamp(),
+                "deadline": self.deadline(student).timestamp() if state == "running" and remaining >= 0 else None,
+                "pending_close": self.pending_close if student is None else bool(
+                    state == "ended" and not submitted and save_cutoff
+                    and now < save_cutoff + timedelta(seconds=self.save_grace)
+                ),
+                "extra_seconds": self.extra_seconds.get("", 0) + self.extra_seconds.get(student, 0),
                 **(self.status_questions(student) if details else {}),
                 "resources": {key: item["title"] for key, item in exam.get("resources", {}).items()},
                 "research_opt_in": research,
                 "integrity_disclosure": exam.get("integrity_disclosure"),
                 "research_disclosure": exam.get("research_disclosure") if research else None,
                 "research_consent": bool(research and student and tm.has_consent(self.exam_id, student)),
-                "submitted": student is not None and tm.grade_result(self.exam_id, student) is not None,
+                "submitted": submitted,
             }
 
     def grade_work(self, student, answers):
@@ -332,8 +451,8 @@ class ExamManager:
             work["configuration_error"] = str(error)
         return work
 
-    def queue_submission(self, student, answers):
-        return tm.save_submission(self.exam_id, student, self.grade_work(student, answers))
+    def queue_submission(self, student, answers, *, edit_events=()):
+        return tm.save_submission(self.exam_id, student, self.grade_work(student, answers), edit_events=edit_events)
 
     def grade_submission(self, student, work):
         started = time.perf_counter()

@@ -64,9 +64,8 @@
         {% include "modules/timemachine.html" %}
 
         {% include "modules/playback.html" %}
-
-
-
+        {% include "modules/review.html" %}
+        {% include "modules/similarity.html" %}
         {% include "modules/results.html" %}
             </div>
 
@@ -94,6 +93,8 @@
     <script src="{{ url_for("admin_bp.static", filename="js/students.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/timemachine.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/playback.js") }}"></script>
+    <script src="{{ url_for("admin_bp.static", filename="js/review.js") }}"></script>
+    <script src="{{ url_for("admin_bp.static", filename="js/similarity.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/results.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/exam_builder.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/main.js") }}"></script>

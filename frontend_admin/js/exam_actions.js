@@ -24,6 +24,24 @@ rosterForm.addEventListener('submit', async event => {
     }
 });
 
+const timeExtensionForm = document.getElementById('timeExtensionForm');
+timeExtensionForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const examId = globalExamId;
+    if (!examId) return;
+    const student = document.getElementById('extensionStudent').value.trim();
+    const minutes = document.getElementById('extraMinutes').valueAsNumber;
+    const status = document.getElementById('extensionStatus');
+    status.textContent = '';
+    const changed = await applyExamAction('exam/' + encodeURIComponent(examId) + '/extend_time', {
+        minutes, ...(student && { student_no: student }),
+    });
+    if (changed && globalExamId === examId) {
+        status.textContent = student ? `${student} numaralı öğrenciye ${minutes} dakika eklendi.`
+            : `Sınava ${minutes} dakika eklendi.`;
+    }
+});
+
 async function applyExamAction(action, body) {
     if (examActionPending) return false;
     examActionPending = true;
@@ -100,6 +118,10 @@ async function restoreExamState() {
         const examId = status.exam?.exam_id || null;
         if (globalExamId !== examId) {
             globalExamId = examId;
+            document.getElementById('extensionStatus').textContent = '';
+            timeExtensionForm.reset();
+            if (document.getElementById('processReviewPanel').open) loadReview();
+            if (document.getElementById('similarityPanel').open) loadSimilarity();
             resetPlayback();
             allResults = [];
             renderResultsList();

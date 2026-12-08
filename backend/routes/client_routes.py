@@ -12,7 +12,9 @@ from .auth_routes import session_hash, student_session_valid
 
 client_bp = Blueprint("client_bp", __name__)
 CODE_LIMIT = 64 * 1024
-EVENTS = {"focus_lost", "focus_returned", "copy", "cut", "paste"}
+EVENTS = {"focus_lost", "focus_returned", "copy", "cut", "paste", "drop", "contextmenu",
+          "fullscreen_enter", "fullscreen_exit", "window_small", "idle"}
+EDIT_SOURCES = ("input", "type", "undo", "redo", "suggestion", "format", "auto")
 
 
 @client_bp.errorhandler(InvalidQuestion)
@@ -78,7 +80,7 @@ def preview_operation(student, execute):
         try:
             with exam.lock:
                 exam.refresh_state()
-                if student and (exam_id != exam.exam_id or exam.exam_state != "running"
+                if student and (exam_id != exam.exam_id or exam.student_state(student) != "running"
                                 or not login_store.login_valid(owner, exam_id, student)
                                 or tm.grade_result(exam_id, student) is not None):
                     return {"error": "Sınav etkin değil veya cevaplarınız teslim edildi.", "code": "editing_closed"}, 403
@@ -134,9 +136,30 @@ def answer_map(items, questions):
     return answers
 
 
+def edit_events(items, questions, earliest, latest):
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items[:128]:
+        if not isinstance(item, dict) or not valid_id(item.get("id")):
+            continue
+        question = question_key(item.get("question_id"), questions)
+        stamp = item.get("timestamp")
+        source = item.get("source")
+        counts = [item.get(field) for field in ("range_offset", "range_length", "inserted_length", "characters")]
+        if (question is None or type(stamp) not in (int, float) or not earliest <= stamp <= latest
+                or source not in EDIT_SOURCES or any(type(count) is not int or not 0 <= count <= CODE_LIMIT
+                                                     for count in counts)):
+            continue
+        if counts[3] <= counts[2]:
+            result.append((item["id"], "q" + question, datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                           *counts, source))
+    return result
+
+
 def permit_edit(student, data):
     exam.refresh_state()
-    return (exam.exam_state == "running" and data.get("exam_id", exam.exam_id) == exam.exam_id
+    return (exam.student_state(student) == "running" and data.get("exam_id", exam.exam_id) == exam.exam_id
             and (not student or student_session_valid(exam.exam_id, student))
             and (not student or tm.grade_result(exam.exam_id, student) is None))
 
@@ -228,7 +251,7 @@ def save_code():
     data = request.get_json()
     with exam.lock:
         running = permit_edit(student, data)
-        cutoff = exam.exam_paused_at or (exam.exam_ended_at if exam.pending_close else None)
+        cutoff = exam.save_cutoff(student)
         now = datetime.now(timezone.utc).timestamp()
         if not running and (not cutoff or data.get("exam_id") != exam.exam_id
                             or not student_session_valid(exam.exam_id, student)
@@ -251,7 +274,10 @@ def save_code():
             if not running and stamp > cutoff.timestamp():
                 return editing_closed()
             edited_at["q" + question_key(item["question_id"], questions)] = min(stamp, now)
-        tm.save_snapshots(exam.exam_id, student, answers, exam.active_language, "autosave", edited_at=edited_at)
+        events = edit_events(data.get("edit_events"), questions, exam.exam_started_at.timestamp() - 2,
+                            now + 2 if running else cutoff.timestamp())
+        tm.save_snapshots(exam.exam_id, student, answers, exam.active_language, "autosave", edited_at=edited_at,
+                          edit_events=events)
         return jsonify(status="saved")
 
 
@@ -282,14 +308,16 @@ def submit():
         if result is not None:
             complete = result and result.get("grading") != "needs_review"
             return jsonify(message="Cevaplarınız teslim edildi.", grading="complete" if complete else "pending")
-        if exam_id != exam.exam_id or exam.exam_state != "running":
+        if exam_id != exam.exam_id or exam.student_state(student) != "running":
             return editing_closed()
         try:
             answers = answer_map(data.get("questions"), exam.exam_data["questions"])
         except ValueError:
             return invalid_answers()
         try:
-            queued = exam.queue_submission(student, answers)
+            events = edit_events(data.get("edit_events"), exam.exam_data["questions"],
+                                exam.exam_started_at.timestamp() - 2, datetime.now(timezone.utc).timestamp() + 2)
+            queued = exam.queue_submission(student, answers, edit_events=events)
         except sqlite3.Error:
             current_app.logger.exception("Could not save the submission")
             return client_error("submission_failed", "Teslim kaydedilemedi. Tekrar deneyin.", 503)

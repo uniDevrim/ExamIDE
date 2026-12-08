@@ -9,7 +9,8 @@ const examId = 'browser_' + randomUUID();
 const studentId = () => 's' + randomUUID().slice(0, 8);
 const description = 'Array <values>\nKeep this second line.';
 const firstCode = 'print(input())';
-const secondCode = 'print(input())  # second student';
+const comparisonCode = 'def clean(parts):\n    result = []\n    for part in parts:\n        if part.strip():\n            result.append(part.strip())\n    return result\nprint(" ".join(clean([input()])))';
+const secondCode = comparisonCode.replaceAll('part', 'word').replaceAll('result', 'output') + '\n# second student';
 const exam = {
     exam_id: examId, time: 15, language: 'python', name: 'Synthetic browser regression',
     description: 'Browser smoke fixture', research_opt_in: true, questions: {
@@ -130,6 +131,14 @@ async function main() {
         }
         await student.locator('#acknowledgeExamRules').click();
         await waitForPage(student, () => window.monaco && canEdit() && monacoEditor);
+        await operator.locator('#extraMinutes').fill('1');
+        await operator.locator('#extendTimeButton').click();
+        await operator.locator('#extensionStatus').getByText('Sınava 1 dakika eklendi.').waitFor();
+        await operator.locator('#extensionStudent').fill(firstId);
+        await operator.locator('#extraMinutes').fill('2');
+        await operator.locator('#extendTimeButton').click();
+        await operator.locator('#extensionStatus').getByText(firstId + ' numaralı öğrenciye 2 dakika eklendi.').waitFor();
+        await waitForPage(student, () => lastExtraSeconds === 180);
         const edit = (page, code) => page.evaluate(value => {
             monacoEditor.executeEdits('smoke', [{ range: monacoEditor.getModel().getFullModelRange(), text: value }]);
         }, code);
@@ -144,6 +153,7 @@ async function main() {
             if (saveAttempts === 1) return route.fulfill({ status: 503, json: { error: 'Synthetic save failure' } });
             return route.continue();
         });
+        await edit(student, firstCode + '\n# ' + 'x'.repeat(115));
         await edit(student, firstCode);
         await student.locator('#draftSaveError').waitFor({ state: 'visible', timeout: 15000 });
         await student.locator('#draftSaveError').waitFor({ state: 'hidden', timeout: 15000 });
@@ -151,14 +161,31 @@ async function main() {
         const drafts = await student.request.get(base + '/api/client/my_codes?exam_id=' + examId);
         assert.equal((await drafts.json()).q1.code, firstCode);
         await student.unroute('**/api/client/save_code');
+        await operator.locator('#processReviewPanel summary').click();
+        const reviewStudent = operator.locator('#reviewStudents tr').filter({ hasText: firstId });
+        await reviewStudent.getByText('Ani kod ekleme × 1', { exact: false }).waitFor();
+        await reviewStudent.getByRole('button', { name: 'Son olayı izle' }).click();
+        await operator.locator('#playbackFlags button').filter({ hasText: 'Ani kod ekleme' }).click();
+        await waitForPage(operator, () => document.getElementById('playbackStatus').textContent.includes('Geçmiş'));
         console.log('Failed autosave shown and retried successfully.');
 
         const override = process.env.EXAMIDE_SMOKE_COMPOSE_OVERRIDE;
         if (override) {
+            const beforeRestart = (await (await student.request.get(base + '/api/client/exam/status')).json()).remaining_seconds;
             execFileSync('docker', ['compose', '-p', process.env.EXAMIDE_SMOKE_PROJECT || 'examide-repair-smoke',
                 '-f', 'docker-compose.yml', '-f', override, 'up', '-d', '--no-deps', '--no-build',
                 '--force-recreate', 'backend'], { stdio: 'inherit' });
             await waitForBackend();
+            if (process.env.EXAMIDE_AUTO_PAUSE_ON_RESTART === '1') {
+                await waitForPage(operator, () => examState === 'paused');
+                await student.locator('#overlayPaused').waitFor({ state: 'visible' });
+                const paused = await (await student.request.get(base + '/api/client/exam/status')).json();
+                assert.equal(paused.state, 'paused');
+                assert.equal(paused.extra_seconds, 180);
+                assert(paused.remaining_seconds >= beforeRestart - 3, 'Restart should preserve exam time');
+                await operator.locator('#btnResume').click();
+                await waitForPage(operator, () => examState === 'running');
+            }
         }
         await student.reload();
         await waitForPage(student, code => typeof canEdit === 'function' && canEdit()
@@ -213,6 +240,7 @@ async function main() {
         await student.unroute(heartbeat);
         await student.evaluate(() => doPoll());
         await student.locator('#reconnectBanner').waitFor({ state: 'hidden' });
+        await edit(student, comparisonCode);
 
         const submitStarted = Promise.withResolvers();
         const releaseSubmit = Promise.withResolvers();
@@ -274,6 +302,10 @@ async function main() {
         await operator.evaluate(() => endExam());
         await waitForPage(operator, () => examState === 'ended');
         await waitForPage(operator, () => !examClosing);
+        await operator.locator('#similarityPanel summary').click();
+        await operator.locator('#similarityPairs').getByText('100%').waitFor();
+        await operator.locator('#similarityPairs').getByRole('button', { name: 'Karşılaştır' }).click();
+        await operator.locator('#diffRows').getByText('8  # second student').waitFor();
         const nextId = examId + '_next';
         const nextCodes = await start({ ...exam, exam_id: nextId, name: 'Second sitting', time: '0:24' });
         assert(await operator.locator('#playbackAccordion').isHidden());
@@ -307,7 +339,7 @@ async function main() {
         assert.deepEqual(await student.evaluate(() => window.cspViolations), []);
         assert.deepEqual(external, []);
         assert.deepEqual(errors, []);
-        console.log('Browser regressions passed: strict CSP, queue status, consent, custom input, reconnect, autosave, deadline flush, submission and playback.');
+        console.log('Browser regressions passed: timed extensions, edit review, similarity, strict CSP, preview queue, autosave, deadline flush and playback.');
     } finally {
         await operator.evaluate(() => fetch('/api/admin/end_exam', { method: 'POST' })).catch(() => {});
         await browser.close();
