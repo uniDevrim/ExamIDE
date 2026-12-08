@@ -1,0 +1,437 @@
+"""Single-use, network-disabled Docker execution for submissions."""
+
+import json
+import math
+import os
+import secrets
+import socket
+import struct
+import threading
+import time
+from collections import deque
+from contextlib import contextmanager
+
+from . import driver_generator
+
+LANGUAGES = ("python", "cpp", "csharp")
+IMAGE = "exam-grader-iso"
+OUTPUT_LIMIT = 1024 * 1024
+ARTIFACT_LIMIT = 8 * 1024 * 1024
+LABEL = "examide.execution"
+USER = "10001:10001"
+IDLE_LIFETIME = 180
+WARM_REFRESH = 150
+CSPROJ = b"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+<OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
+<AssemblyName>Submission</AssemblyName><NuGetAudit>false</NuGetAudit>
+<UseSharedCompilation>false</UseSharedCompilation>
+</PropertyGroup></Project>"""
+
+
+class SandboxUnavailable(Exception):
+    pass
+
+
+class OutputLimitExceeded(Exception):
+    pass
+
+
+def compare_output(actual, expected):
+    if type(actual) is bool or type(expected) is bool:
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        try:
+            return math.isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-8)
+        except OverflowError:
+            return actual == expected
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            compare_output(a, b) for a, b in zip(actual, expected)
+        )
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            compare_output(value, expected[key]) for key, value in actual.items()
+        )
+    if isinstance(actual, str) and isinstance(expected, str):
+        return actual.replace("\r\n", "\n").strip() == expected.replace("\r\n", "\n").strip()
+    if isinstance(actual, str) or isinstance(expected, str):
+        try:
+            if isinstance(actual, str):
+                return compare_output(json.loads(actual), expected)
+            return compare_output(actual, json.loads(expected))
+        except (ValueError, RecursionError):
+            return False
+    return actual == expected
+
+
+def parse_results(payload, nonce, count):
+    prefix = nonce.encode("ascii") + b"\n"
+    if not payload.startswith(prefix):
+        raise ValueError("Invalid result frame")
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Invalid result number")
+        return number
+
+    rows = json.loads(payload[len(prefix):], parse_float=finite_float, parse_constant=finite_float)
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ValueError("Wrong result count")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index:
+            raise ValueError("Invalid result index")
+        if row.get("status") == "success" and "output" in row:
+            continue
+        if row.get("status") != "error":
+            raise ValueError("Invalid result status")
+    return rows
+
+
+def container_config(phase):
+    memory = "512m" if phase == "compile" else "128m"
+    return {
+        "command": ["sleep", str(IDLE_LIFETIME)],
+        "detach": True,
+        "auto_remove": True,
+        "init": True,
+        "user": USER,
+        "network_mode": "none",
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "read_only": True,
+        "tmpfs": {
+            "/tmp": "rw,nosuid,nodev,noexec,size=32m,mode=1777",
+            "/work": "rw,nosuid,nodev,exec,size=96m,mode=0700,uid=10001,gid=10001",
+        },
+        "working_dir": "/work",
+        "mem_limit": memory,
+        "memswap_limit": memory,
+        "pids_limit": 64,
+        "cpu_period": 100000,
+        "cpu_quota": 100000,
+        "labels": {"created_by": LABEL},
+        "environment": {
+            "HOME": "/work", "DOTNET_CLI_HOME": "/work",
+            "DOTNET_NOLOGO": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    }
+
+
+class Sandbox:
+    def __init__(self):
+        self.strategy = os.getenv("EXAMIDE_EXECUTION_STRATEGY", "warm-batch")
+        if self.strategy not in {"cold", "warm-single", "warm-batch"}:
+            raise ValueError("Invalid EXAMIDE_EXECUTION_STRATEGY")
+        self.pool_size = max(0, int(os.getenv("EXAMIDE_POOL_SIZE", "3")))
+        self.capacity = max(1, int(os.getenv("EXAMIDE_EXECUTION_SLOTS", "4")))
+        self.pools = {phase: deque() for phase in ("compile", "run")}
+        self.pool_lock = threading.Lock()
+        self.condition = threading.Condition()
+        self.waiting = deque()
+        self.active = 0
+        self.stop = threading.Event()
+        self.client = None
+        self.client_lock = threading.Lock()
+        self.maintainer = None
+
+    def connect(self):
+        import docker
+
+        with self.client_lock:
+            if self.client is None:
+                client = docker.from_env(timeout=15)
+                self.client = client
+            return self.client
+
+    def start(self):
+        if self.maintainer is None and self.strategy != "cold" and self.pool_size:
+            self.maintainer = threading.Thread(target=self.maintain, daemon=True)
+            self.maintainer.start()
+
+    def maintain(self):
+        while not self.stop.is_set():
+            for phase, ready in self.pools.items():
+                with self.pool_lock:
+                    expired = ready.popleft()[0] if ready and ready[0][1] <= time.monotonic() else None
+                    refill = len(ready) < self.pool_size
+                if expired:
+                    self.remove(expired)
+                if refill:
+                    try:
+                        container = self.create_container(phase)
+                        with self.pool_lock:
+                            if not self.stop.is_set():
+                                ready.append((container, time.monotonic() + WARM_REFRESH))
+                                continue
+                        self.remove(container)
+                    except Exception:
+                        self.stop.wait(2)
+                        break
+            self.stop.wait(0.25)
+
+    def create_container(self, phase):
+        image = os.getenv("EXAMIDE_GRADER_IMAGE", IMAGE)
+        config = container_config(phase)
+        del config["detach"]
+        container = self.connect().containers.create(image, **config)
+        try:
+            container.start()
+        except Exception:
+            self.remove(container)
+            raise
+        return container
+
+    @contextmanager
+    def slot(self):
+        ticket = object()
+        with self.condition:
+            self.waiting.append(ticket)
+            try:
+                available = self.condition.wait_for(
+                    lambda: self.waiting[0] is ticket and self.active < self.capacity,
+                    timeout=20,
+                )
+                if not available:
+                    raise SandboxUnavailable("Execution queue timed out")
+                self.active += 1
+            finally:
+                self.waiting.remove(ticket)
+                self.condition.notify_all()
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+    @staticmethod
+    def remove(container):
+        try:
+            container.remove(force=True)
+        except Exception:
+            # Docker may already have removed it or may be recovering.
+            pass
+
+    @contextmanager
+    def container(self, phase):
+        from docker.errors import NotFound
+
+        while True:
+            with self.pool_lock:
+                ready = self.pools[phase]
+                container = ready.popleft()[0] if ready else None
+            if container is None:
+                container = self.create_container(phase)
+                break
+            try:
+                container.reload()
+            except NotFound:
+                continue
+            if container.status == "running":
+                break
+            self.remove(container)
+        try:
+            yield container
+        finally:
+            self.remove(container)
+
+    def close(self):
+        self.stop.set()
+        if self.maintainer:
+            self.maintainer.join(timeout=2)
+        with self.pool_lock:
+            remaining = [container for ready in self.pools.values() for container, _ in ready]
+            for ready in self.pools.values():
+                ready.clear()
+        for container in remaining:
+            self.remove(container)
+
+    def exec(self, container, command, stdin=b"", timeout=10, limit=OUTPUT_LIMIT, env=None):
+        api = self.connect().api
+        exec_id = api.exec_create(
+            container.id, ["timeout", "--signal=KILL", f"{timeout}s", *command],
+            stdin=True, stdout=True, stderr=True, environment=env,
+        )["Id"]
+        stream = api.exec_start(exec_id, socket=True)
+        # Compose uses Docker's TCP proxy. The SDK returns a SocketIO for TCP.
+        connection = getattr(stream, "_sock", stream)
+        deadline = time.monotonic() + timeout + 2
+        buffers = {1: bytearray(), 2: bytearray()}
+
+        def read_exact(size):
+            result = bytearray()
+            while len(result) < size:
+                connection.settimeout(max(0.001, deadline - time.monotonic()))
+                data = connection.recv(size - len(result))
+                if not data:
+                    if result:
+                        raise SandboxUnavailable("Truncated Docker stream")
+                    return b""
+                result.extend(data)
+            return result
+
+        try:
+            connection.settimeout(max(0.001, deadline - time.monotonic()))
+            connection.sendall(stdin)
+            connection.shutdown(socket.SHUT_WR)
+            while header := read_exact(8):
+                channel, size = struct.unpack("!B3xI", header)
+                if channel not in buffers:
+                    raise SandboxUnavailable("Invalid Docker stream")
+                if size > limit - len(buffers[1]) - len(buffers[2]):
+                    raise OutputLimitExceeded()
+                data = read_exact(size)
+                if len(data) != size:
+                    raise SandboxUnavailable("Truncated Docker stream")
+                buffers[channel].extend(data)
+        finally:
+            stream.close()
+            if connection is not stream:
+                connection.close()
+        exit_code = api.exec_inspect(exec_id)["ExitCode"]
+        if exit_code is None:
+            raise SandboxUnavailable("Docker did not report an exit status")
+        return exit_code, bytes(buffers[1]), bytes(buffers[2])
+
+    def write_file(self, container, filename, contents):
+        code, _, _ = self.exec(
+            container, ["sh", "-c", 'umask 077; cat > "$1"', "write", filename], contents,
+        )
+        if code:
+            raise SandboxUnavailable("Could not stage submission")
+
+    def build(self, language, source, function):
+        if language == "cpp":
+            sources = {"main.cpp": source}
+            command = ["g++", "-std=c++17", "-O2", "main.cpp", "-o", "app"]
+            artifacts = ["app"]
+        else:
+            sources = {"Program.cs": source, "Submission.csproj": CSPROJ}
+            command = ["dotnet", "build", "Submission.csproj", "--nologo", "--disable-build-servers",
+                       "--output", "/work/out", "-p:RestoreConfigFile=/etc/examide-nuget.config", "-m:1"]
+            artifacts = ["out/Submission.dll", "out/Submission.deps.json", "out/Submission.runtimeconfig.json"]
+            if function:
+                command.append("-p:StartupObject=DriverProgram")
+
+        with self.container("compile") as container:
+            for name, contents in sources.items():
+                self.write_file(container, name, contents)
+            status, stdout, stderr = self.exec(container, command, timeout=15)
+            if status:
+                return {}, status, stdout, stderr
+            files = {}
+            for name in artifacts:
+                status, contents, stderr = self.exec(container, ["cat", name], limit=ARTIFACT_LIMIT)
+                if status:
+                    raise SandboxUnavailable("Compiler output is missing")
+                files[name.rsplit("/", 1)[-1]] = contents
+            return files, 0, b"", b""
+
+    def execute(self, language, source, inputs, *, function=False, timeout=10):
+        """Compile once, then consume one runtime container per batch or case."""
+        timeout = min(10, max(1, int(timeout)))
+        with self.slot():
+            files = {"main.py": source.encode("utf-8")}
+            command = ["python3", "-I", "/work/main.py"]
+            if language != "python":
+                files, status, stdout, stderr = self.build(language, source.encode("utf-8"), function)
+                if status:
+                    return [(status, stdout, stderr, "compile")] * len(inputs)
+                command = ["./app"] if language == "cpp" else ["dotnet", "Submission.dll"]
+
+            results = []
+            for stdin, nonce in inputs:
+                with self.container("run") as container:
+                    for name, contents in files.items():
+                        self.write_file(container, name, contents)
+                    if language == "cpp" and self.exec(container, ["chmod", "700", "app"])[0]:
+                        raise SandboxUnavailable("Could not stage executable")
+                    run_command = command
+                    if function:
+                        run_command = ["sh", "-c", 'exec 3>&1 1>&2; exec "$@"', "run", *command]
+                    try:
+                        result = self.exec(
+                            container, run_command, stdin, timeout,
+                            env={"EXAMIDE_NONCE": nonce} if nonce else None,
+                        )
+                        results.append((*result, "run"))
+                    except OutputLimitExceeded:
+                        results.append((125, b"", b"Output exceeded 1 MiB", "output_limit"))
+                    except TimeoutError:
+                        results.append((124, b"", b"Execution timed out", "run"))
+            return results
+
+    def run_code(self, code, language, stdin="", timeout=10):
+        started = time.monotonic()
+        try:
+            status, stdout, stderr, _ = self.execute(language, code, [(stdin.encode(), None)], timeout=timeout)[0]
+        except OutputLimitExceeded:
+            status, stdout, stderr = 125, b"", b"Output exceeded 1 MiB"
+        if status in (124, 137) and not stderr:
+            stderr = b"Execution exceeded a time or memory limit"
+        return {"exit_code": status, "stdout": stdout.decode("utf-8", "replace"),
+                "stderr": stderr.decode("utf-8", "replace"), "duration": round(time.monotonic() - started, 3)}
+
+    def grade(self, code, language, question, cases):
+        if not cases:
+            return []
+        expected = [case.get("expected", case.get("output", "")) for case in cases]
+        name = question.get("function_name")
+        groups = [[case] for case in cases]
+        if name and self.strategy == "warm-batch":
+            groups = [cases]
+        inputs = []
+        for group in groups:
+            if name:
+                nonce = secrets.token_hex(16)
+                inputs.append((json.dumps([{"input": test.get("input", [])} for test in group]).encode(), nonce))
+            else:
+                value = group[0].get("input", "")
+                inputs.append(((value if isinstance(value, str) else json.dumps(value)).encode(), None))
+        if name:
+            if language == "python":
+                code = driver_generator.generate_python_driver(code, name)
+            else:
+                generate = (driver_generator.generate_cpp_driver if language == "cpp"
+                            else driver_generator.generate_csharp_driver)
+                code = generate(code, name, question.get("parameters", []), question.get("return_type", ""))
+
+        try:
+            runs = self.execute(language, code, inputs, function=bool(name),
+                                timeout=question.get("run-time-limit", 10))
+        except OutputLimitExceeded:
+            runs = [(125, b"", b"Compiler output exceeded its limit", "output_limit")] * len(groups)
+        except Exception as exc:
+            raise SandboxUnavailable("Grading service unavailable") from exc
+
+        results = []
+        for group, (_, nonce), (status, stdout, stderr, phase) in zip(groups, inputs, runs):
+            if status:
+                error_type = {"compile": "compilation", "run": "runtime"}.get(phase, phase)
+                if phase == "run" and status in (124, 137):
+                    error_type = "timeout" if status == 124 else "resource_limit"
+                    if not stderr:
+                        stderr = b"Execution exceeded a time or memory limit"
+                rows = [{"status": "error", "error_type": error_type,
+                         "message": (stderr or stdout).decode("utf-8", "replace")} for _ in group]
+            elif nonce:
+                try:
+                    rows = parse_results(stdout, nonce, len(group))
+                except (ValueError, RecursionError):
+                    rows = [{"status": "error", "error_type": "output_parse",
+                             "message": "Invalid function output"} for _ in group]
+            else:
+                rows = [{"status": "success", "output": stdout.decode("utf-8", "replace")}]
+            for row in rows:
+                index = len(results)
+                actual = row.get("output")
+                error = row["status"] == "error"
+                passed = not error and compare_output(actual, expected[index])
+                results.append({
+                    "index": index, "actual": actual, "expected": expected[index], "passed": passed,
+                    "status": "error" if error else ("passed" if passed else "failed"),
+                    "stdout": row.get("stdout", ""), "error_message": row.get("message"),
+                    "error_type": row.get("error_type", "runtime") if error else (None if passed else "wrong_answer"),
+                })
+        return results
