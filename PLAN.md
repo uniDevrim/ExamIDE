@@ -1,42 +1,79 @@
-# ExamIDE proposal implementation
+# ExamIDE implementation and verification plan
 
-This plan maps the research proposal to the existing Flask, Nginx, SQLite and Docker prototype. Preserve student login, the exam JSON format, administrator controls, playback and the existing language identifiers.
+Use this plan to finish the LAN exam platform in priority order. Start by running the baseline and checking outstanding correctness issues. The next major feature is reference-solution variants and question pools. Record results under **Verification**, identifying the commit, environment, workload, and outstanding dependencies.
 
-## 1. Isolated execution and grading
+## Repository and delivery
 
-- Give every run a single-use container. Keep a bounded warm pool and expose a cold-start mode for comparison. Bound execution concurrency, queue wait, wall time and combined output.
-- Use network-disabled, non-root containers with no Linux capabilities, no new privileges, a read-only root, bounded scratch space, PID and CPU limits, a configurable 64–512 MiB runtime profile and a 512 MiB compiler profile. Keep the Docker socket on a separate network behind the policy proxy and scope its operations to the pinned sandbox image and Compose project.
-- Preserve Python, C++ and C# and exercise both function and standard-input questions. Compile separately from execution, and transfer only the build artifacts. Feed cases as input while retaining expected values on the Flask side. Distinguish infrastructure failures from student results and compare structured outputs recursively with the proposal's numeric tolerance.
-- Validate the result format and separate it from diagnostic output. The generated function wrapper shares a process with student code, so a descriptor or nonce available inside that process cannot authenticate its behavior. The host must own verdicts, scoring and hidden test expectations. Do not put hidden test results in student responses.
-- Verify container configuration, cleanup, repeated runs, timeouts and mixed public/hidden test grading. Record any Linux-only verification that still needs to run.
+| Handoff reference | Value |
+| --- | --- |
+| Repository | https://github.com/uniDevrim/ExamIDE.git |
+| Implementation baseline on `varol` and `origin/varol` | `d294e283c51d9fd0ff2c750a29016c879a89d6df` — exam timing controls and process review |
+| Previous implementation commits | `0ff3a43` — Docker policy and execution measurement · `4db1b1a` — final drafts and grading hardening |
+| Protected `master` at handoff | `8612c8e895ab64c027ddc150419cf70557c72a27` |
 
-## 2. Recovery and offline use
+Work on the existing `varol` branch. Record the actual local and live remote tips, index and working-tree status, and hashes of `to-do.txt` and `report.md` at the start of each delivery. Inspect intervening commits and carry them forward. Leave `master`, both protected files, and unrelated user edits untouched. Deliver one new conventional commit per requested delivery. Stage explicit paths and push only to `origin/varol` with a normal fast-forward push.
 
-- Restore saved exam state and timing on startup. Persist state transitions before acknowledging them, keep SQLite WAL, and allow NORMAL and FULL synchronous modes with a 30-second busy timeout.
-- Offer automatic restart pause at the last durable checkpoint and instructor-controlled extensions for the whole class or an individual student. Keep each student's deadline and final-save grace period independent.
-- Save changed answers every 10 seconds, including intentional deletions. Flush at the deadline, on pause, on question switches and when the page is hidden. Keep the current JSONL history usable. An optional verified SQLite backup runs every 60 seconds during an active exam.
-- Build local assets with locked versions of Monaco, Bootstrap and Bootstrap Icons. Keep runtime browser requests same-origin and use system font fallbacks. Document prebuilding images before disconnecting the lab from the internet.
-- Export approved, consenting participants' snapshots as ProgSnap2 archives with keyed pseudonyms and no direct identity or IP fields. Keep research enablement separate from grading. Run format and synthetic-data checks.
+## Scope and baseline
 
-## 3. Exam variants and review
+- **Previously verified.** The last implementation recorded 55 passing backend tests, Chromium smoke tests, full Docker exams for all three languages with research export, and a live grader policy audit. Existing features include final-draft recovery, parallel grading, warm pools, personal and class extensions, restart auto-pause, edit-event review, similarity comparison, grade CSV, and the pre-exam consent flow. See the historical results below for limitations.
+- **Explicitly open in the earlier plan.** Reference solutions, question pools, instructor regrading, retention tooling, the per-language sandbox suite, the full lab deployment guide, native Linux performance and crash matrices, VM power-cut trials, and the approved pilot.
+- **Additional master-prompt requirements.** The detailed instructor, student, export, and operations requirements below also come from the original implementation prompt. Read `README.md` and trace each requirement through its real entry point and tests before marking it complete or scheduling a change. Implement missing behavior and add coverage for verified gaps.
+- **Compatibility.** Preserve existing exam JSON, stable question IDs, the `python`, `cpp`, and `csharp` identifiers, roster login and reconnect, admin CSRF, playback, and exam-scoped data. Keep student-facing messages in Turkish with stable machine-readable API error codes. Research participation and integrity signals must never affect marks.
 
-- Add opt-in question shuffling with stable question IDs and deterministic per-student variants. Use constrained integer ranges and explicit templates for question text, test inputs and expected values. Render the identical variant for preview and final grading after refresh or restart.
-- Record clipboard deterrence and tab/focus events during the exam. Pair these events with server-timestamped snapshots to flag block insertions, typing-rate changes and post-focus jumps in the review interface. Keep signals separate from marks and make the initial 100-character and 400-characters-per-minute thresholds configurable or reviewable.
-- Persist edit lengths and times with autosave. Show review flags and completed focus gaps across the exam, with links to playback. Screen final answers for token fingerprint similarity and allow an instructor to compare the original code side by side.
-- Make final grading idempotent and expose per-question points through authenticated instructor results.
+## 1. Correctness, isolated execution, and recovery
 
-## 4. Measurement and pilot
+- Recheck deadline, pause, question-switch, page-hide, and reconnect saves, including intentional deletions, late/stale save ordering, and each student's final-save grace. Verify deadline warnings, atomic grading claims, retry and stale-claim recovery, batch fallback, Python per-case driver errors, and enforcement of the displayed memory limit. Check public preview, custom input, private grading, and separation of infrastructure failures from student outcomes.
+- Preserve single-use containers, bounded pools and queues, isolated compilation, non-root execution, network isolation, dropped capabilities, read-only root, bounded scratch space, PID/CPU limits, 64–512 MiB runtime profiles, and the 512 MiB compiler profile. Keep the Docker control network restricted to the scoped policy proxy and pinned grader image. The host owns scoring, recursive comparison with numeric tolerance, and hidden expectations. A result frame from a process shared with student code cannot authenticate the verdict.
+- Complete the defensive sandbox matrix with at least 20 applicable checks per language. Use configuration inspection, bounded fixtures, and host-side assertions for resource limits, isolation, confidentiality, diagnostics, deadlines, and cleanup. Identify any checks requiring specialist lab validation. Track per-language coverage separately from the 23 previously tested proxy profile rejections.
+- Verify cold creation, pool refill and hit/miss metrics, compile concurrency, queue position, retry/backoff, and queue/acquisition/compile/run timings through the API and benchmark outputs. Exercise mixed public and hidden cases and repeated runs. Document how the unlimited-rate Compose override changes measurement conditions.
+- Preserve SQLite WAL, the 30-second busy timeout, and configurable NORMAL/FULL modes. Verify durable state transitions, the 10-second changed-answer autosave, and the separate optional 60-second verified SQLite backup during an exam. Exercise backup rotation, startup integrity failure on a disposable copy, documented draft recovery, queued local edits on reconnect, and the two restart clock policies.
 
-- Prepare reproducible performance runs for cold start, warm single-test and warm batch execution at 10, 30, 60 and 90 clients, with three languages. Use three warm-up runs and 30 measured repeats per cell. Capture errors, median/P95, CPU and memory. On native Linux, compare the results with the proposal's 60-client targets of 3 seconds interpreted and 5 seconds compiled.
-- Compare NORMAL and FULL with 60 autosaving clients. Measure recovery rate, acknowledged snapshot recovery and timing for 30 process crashes and ten VM power-cut simulations per mode. Report the observed loss window and the limits of simulation.
-- Use 40 labeled synthetic coding sessions split between calibration and evaluation. Report precision, recall and F1. On authorized lab hardware, record final grading time and collect the measurements required for bootstrap intervals, Cliff's delta and Holm–Bonferroni correction.
-- The research team owns university approval, consent, data retention and disposal, the 30-person rehearsal, the 60–90-person pilot and publication. Keep these milestones open until the team can document completion.
+## 2. Reference-solution variants and question pools
 
-## Development acceptance
+- Extend `backend/variants.py`, exam startup/recovery, student routes, the builder, and grading together. Add sandboxed instructor reference solutions and deterministic generators for bounded integers, lists, and strings. Preserve existing integer templates, explicit public cases, and legacy exam defaults.
+- Support question pools per slot, deterministic test ordering, and optional per-student subsets of hidden cases. Persist each student's sitting, stable question IDs, generated inputs, selected cases, and reference outputs. Validate cached results before grading. Surface reference failures to instructors and keep affected grades pending for resolution.
+- Enforce the same assignment for status, preview, custom input, save, submission, recovery, playback, and grading. Keep reference source and private expectations out of student environments, responses, and diagnostics.
+- **Acceptance.** Exercise two students and two sittings, invalid pool/generator definitions, a failed reference run, an unassigned question request, and backend recreation between preview and submission. Compare realized question IDs, inputs, and shared public-case results before and after restart.
 
-- Run automated backend checks, JavaScript syntax checks and a Docker-based smoke test when an engine is available.
-- Exercise login, start/pause/resume, public preview, save/restore, submission, instructor playback and research export with synthetic identities.
-- Record which checks ran and which require the Linux lab.
+## 3. Instructor workflows
+
+- **Regrade and manual override.** Correct a test or expectation and regrade one, selected, or all submissions from retained work. Preserve the original result, version the correction, audit the actor and reason, and make retries idempotent. Support a commented per-question override. Display the effective score and adjustment history in results and exports. Test a regrade following an override.
+- **Student actions and live monitor.** Support reopening a submission, forced submission, session lock or revocation, and access-code reset. Integrate with time extensions, deadlines, grade jobs, and audit history. Show online status using the 15-second last-seen threshold, submission status, current question, run/test attempts, flags, and age of the last save.
+- **Builder and scoring.** Round-trip public/hidden cases, function and stdin/stdout questions, variables, reference solutions, pools, shuffle and research settings, resources and time limits, points, difficulty, and per-language starter code. Add sandbox dry-run validation before starting a reference-based exam. Support weighted cases, all-or-nothing scoring, zero for compile errors, and manual-review questions. Retain legacy scoring and single-language defaults. Track per-question language selection as optional.
+- **Archive and exports.** Make past sittings independently selectable for results, playback, and export. Migrate legacy submission files idempotently and test two sittings with the same student. Verify CSV and add XLSX for student number, given name, surname, per-question scores, total, submission/grading timestamps, and flag count. Reconcile exported scores with stored adjustments.
+
+## 4. Student experience and data lifecycle
+
+- Exercise saved/answered indicators, last-save time, connection status, custom stdin, keyboard navigation, font size, remembered theme, and Turkish diagnostics through the browser. Map reported error lines to student source and give actionable feedback for a conflicting C++ `main()` or missing C# `Solution`.
+- Verify versioned, exam-configurable disclosure and voluntary, initially unticked research consent before the exam. Record timestamps and support withdrawal until the export cutoff. Disclose integrity monitoring to all students and preserve access for students who decline research.
+- Implement exam-scoped retention with a preview of affected records. Cover snapshots, edit and process events, JSONL mirrors, grade work, roster identities, IPs, backups, and Nginx logs. Support the configured final-grade retention policy, record deletion counts, and document key destruction and the retention clock (the proposal specifies six months after the final report). Prove on synthetic data that purging an eligible sitting preserves another sitting in full.
+- Validate ProgSnap2 structure, consent filtering, and absence of direct identifiers and IPs across code and metadata. Preserve HMAC-SHA256 pseudonyms. Support sequential `OGR_01` identifiers ordered by HMAC, and scan code against roster identifiers with documented redaction or warning behavior.
+
+## 5. Deployment and operations
+
+- Write `docs/LAB_SETUP.md` in Turkish. Cover native Ubuntu/Docker, `runc` and `runsc`, rootless or user-namespace configuration, LAN binding, certificate distribution to Windows PCs, kiosk and firewall setup, and offline image build/save/load. Include pool warm-up, backup paths, clock sync, and a pre-exam checklist. Confirm Monaco, Bootstrap, icons, and fonts work offline through same-origin assets and system fallbacks.
+- Provide an `examide doctor` entry point for secrets (without printing values), TLS, Docker, pinned image digests, disk space, database integrity, grader health, pool readiness, and local assets. Exercise the documented commands wherever the environment permits.
+- Finish request-ID-based structured logging and admin metrics for pool use, queue depth, latency percentiles, database writes, and grading backlog. Support an optional HTTP-to-HTTPS redirect while preserving HTTPS and loopback bind defaults.
+
+## 6. Measurements and research handoff
+
+| Study | Required run | Evidence to retain |
+| --- | --- | --- |
+| H1 preview latency | Cold, warm single-case, and warm batch × 10/30/60/90 clients × three languages. Run 3 warm-ups and 30 measured repeats in each of the 36 cells. | Errors, median/P95, CPU, memory, pool hits and phase timings. Compare native Linux 60-client P95 against <3 s interpreted and <5 s compiled. |
+| H1 final grading | Compare serial and parallel/batched grading on the same 90-student × 3-question × 10-hidden-case fixture, with the same public cases and hardware. | Correct results, per-student and total time, worker time, save grace, and pool usage. The historical one-student serial result uses a different workload. |
+| H2 durability | For each of NORMAL and FULL, use 60 autosaving synthetic clients, 30 process crashes, and 10 power cuts on a disposable VM. | Recovered sessions and acknowledged drafts, worst observed loss window, and time to health. Report process and VM trials separately. |
+| H3 process review | Rerun 40 labeled edit streams with separate calibration and validation sets. | Per-rule and combined precision, recall, and F1. Label synthetic results and assess real-world validity during the approved pilot. |
+
+Use the existing `tests/factorial.py`, `tests/benchmark.py`, `tests/grade_benchmark.py`, `tests/fault_injection.py`, `tests/review_scenarios.py`, and `tests/analyze_runs.py`. Prepare reproducible analysis for bootstrap intervals, Cliff's delta, and Holm–Bonferroni correction where applicable.
+
+The research team owns advisor confirmation, institutional approval and consent, the 30-person rehearsal, the 60–90-person pilot, data disposal, and publication. For each external milestone still pending, record the prerequisite, procedure, expected output, and acceptance criterion. Keep report consistency notes here or in the delivery handoff, covering offline assets, sandbox guarantees, HTTPS, load generation, SQLite/JSONL roles, HMAC pseudonyms, and which measurements have actually run. Leave the local `report.md` untouched.
+
+## 7. Acceptance and delivery checks
+
+1. **Application.** Run `python -m unittest discover -s tests -v` at baseline and after behavioral changes. The Windows checkout has `.test-venv\env\Scripts\python.exe`. Run JavaScript syntax checks on changed scripts and validate Compose configuration against the final tree.
+2. **Live workflows.** Use an isolated disposable Compose project and synthetic identities. Run `tests/browser_smoke.cjs`, `tests/live_smoke.py` for all three languages with research export, and `tests/audit_sandbox.py`. Exercise login, exam transitions, preview, save/restore, submission, playback, restart, and new instructor workflows. Check archive and retention isolation. Verify cleanup of resources created for the run.
+3. **Evidence.** Record the environment, commands, workloads, test counts, observed results and pending external checks. Distinguish a runnable harness, a desktop smoke result, and a completed native Linux experiment.
+4. **Git.** Inspect the full diff and staged paths, run `git diff --cached --check`, compare protected-file hashes, and create one commit on `varol`. Verify its parent and the one-commit range. Push with `git push --no-follow-tags origin refs/heads/varol:refs/heads/varol`. Confirm the live remote tip equals local HEAD, both master tips retain their starting values, and protected-file content and Git status match the baseline. Return the full commit hash, delivered changes, checks run, and outstanding evidence.
 
 ## Verification
 
