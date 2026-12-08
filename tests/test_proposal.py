@@ -14,7 +14,7 @@ from zipfile import ZipFile
 from backend import create_app, timemachine as tm
 from backend.execution_pool import ExamManager, pool_manager
 from backend.process_review import pseudonym, review_flags
-from backend.sandbox import OutputLimitExceeded, Sandbox, compare_output, container_config, parse_results
+from backend.sandbox import OutputLimitExceeded, Sandbox, SandboxUnavailable, compare_output, container_config, parse_results
 
 
 EXAM = {
@@ -116,6 +116,27 @@ class ExamFlow(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as conn:
             stored = conn.execute("SELECT work FROM grade_jobs").fetchone()[0]
         self.assertEqual(json.loads(stored)["answers"], {"q1": "student draft"})
+
+    def test_temporary_runner_failure_leaves_the_same_job_retryable(self):
+        self.start()
+        exam_id, student = EXAM["exam_id"], "12345"
+        pool_manager.queue_submission(student, {"q1": "student draft"})
+        manager = ExamManager()
+        manager.restore()
+        delay = tm.delay_grade
+
+        def delay_then_stop(exam, student_no):
+            delay(exam, student_no)
+            manager.stop.set()
+
+        with (patch.object(manager.sandbox, "grade", side_effect=SandboxUnavailable("unavailable")),
+              patch.object(tm, "delay_grade", side_effect=delay_then_stop), self.assertLogs(level="ERROR")):
+            manager.process_grades()
+        self.assertEqual(tm.grade_result(exam_id, student), {})
+        self.assertIsNone(tm.next_grade())
+        with closing(sqlite3.connect(self.database)) as conn, conn:
+            conn.execute("UPDATE grade_jobs SET retry_after = 0")
+        self.assertEqual(tm.next_grade()[2]["answers"], {"q1": "student draft"})
 
     def test_recovery_keeps_deletion_pause_and_variant(self):
         self.start()

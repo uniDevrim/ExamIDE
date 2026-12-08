@@ -1,0 +1,215 @@
+// Run with Playwright against the disposable ExamIDE stack and synthetic data.
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { chromium } = require(process.env.EXAMIDE_PLAYWRIGHT_PACKAGE || 'playwright-core');
+
+const base = (process.argv[2] || 'http://127.0.0.1:5083').replace(/\/$/, '');
+const examId = 'browser_' + randomUUID();
+const studentId = () => 's' + randomUUID().slice(0, 8);
+const description = 'Array <values>\nKeep this second line.';
+const firstCode = 'print(input())';
+const secondCode = 'print(input())  # second student';
+const exam = {
+    exam_id: examId, time: 15, language: 'python', name: 'Synthetic browser regression',
+    description: 'Browser smoke fixture', questions: {
+        '1': { title: 'Array <values>', description, points: 50, 'run-time-limit': 5, 'memory-limit': 128,
+            'test-cases': [{ input: 'hello\n', expected: 'hello' }] },
+        '2': { title: 'Second question', description: 'Echo again.', points: 50,
+            'run-time-limit': 5, 'memory-limit': 128, 'test-cases': [{ input: 'other', expected: 'other' }] },
+    },
+};
+
+async function waitForBackend() {
+    for (let attempt = 0; attempt < 30; attempt++) {
+        try {
+            if ((await fetch(base + '/login', { signal: AbortSignal.timeout(2000) })).ok) return;
+        } catch {
+            // Nginx may accept the connection before Gunicorn is ready.
+        }
+        await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    throw new Error('The smoke-test backend did not return');
+}
+
+async function waitForRequest(signal, label) {
+    let timeout;
+    try {
+        await Promise.race([signal.promise, new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error(label + ' request did not arrive')), 10000);
+        })]);
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function main() {
+    assert(process.env.EXAMIDE_ADMIN_TOKEN, 'Set EXAMIDE_ADMIN_TOKEN for the disposable stack');
+    const browser = await chromium.launch();
+    const external = [];
+    const errors = [];
+    async function pageFor() {
+        const context = await browser.newContext();
+        await context.route('**/*', route => {
+            const url = route.request().url();
+            if (url.startsWith(base + '/')) return route.continue();
+            external.push(url);
+            return route.abort();
+        });
+        const page = await context.newPage();
+        page.on('pageerror', error => errors.push(error.message));
+        return page;
+    }
+
+    const operator = await pageFor();
+    const student = await pageFor();
+    const firstId = studentId();
+    const secondId = studentId();
+    const firstName = "O'Reilly <Lab>";
+    const secondName = 'Second Lab';
+    try {
+        await operator.goto(base + '/login?token=' + encodeURIComponent(process.env.EXAMIDE_ADMIN_TOKEN));
+        await operator.waitForFunction(() => typeof restoreExamState === 'function');
+        const start = async definition => {
+            await operator.locator('#jsonFileInput').setInputFiles({
+                name: 'synthetic.json', mimeType: 'application/json',
+                buffer: Buffer.from(JSON.stringify(definition)),
+            });
+            await operator.locator('#btnStart').click();
+            await operator.waitForFunction(id => globalExamId === id && examState === 'running', definition.exam_id);
+        };
+        await start(exam);
+        await student.goto(base + '/login');
+        for (const [name, value] of Object.entries({ ogrenci_no: firstId, ad: "O'Reilly", soyad: '<Lab>' })) {
+            await student.locator('[name="' + name + '"]').fill(value);
+        }
+        await student.locator('[name="bolum"]').selectOption({ index: 1 });
+        await student.locator('[name="sinif"]').selectOption('1');
+        await student.locator('form').evaluate(form => form.submit());
+        await student.waitForFunction(() => window.monaco && canEdit() && monacoEditor);
+        const prompt = student.locator('.question-description');
+        assert.equal(await prompt.textContent(), description);
+        assert.equal(await prompt.locator('values').count(), 0);
+        assert.equal(await prompt.evaluate(node => getComputedStyle(node).whiteSpace), 'pre-wrap');
+
+        let saveAttempts = 0;
+        await student.route('**/api/client/save_code', route => {
+            saveAttempts++;
+            if (saveAttempts === 1) return route.fulfill({ status: 503, json: { error: 'Synthetic save failure' } });
+            return route.continue();
+        });
+        await student.evaluate(code => monacoEditor.setValue(code), firstCode);
+        await student.locator('#draftSaveError').waitFor({ state: 'visible', timeout: 15000 });
+        await student.locator('#draftSaveError').waitFor({ state: 'hidden', timeout: 15000 });
+        assert(saveAttempts >= 2);
+        const drafts = await student.request.get(base + '/api/client/my_codes?exam_id=' + examId);
+        assert.equal((await drafts.json()).q1.code, firstCode);
+        await student.unroute('**/api/client/save_code');
+        console.log('Failed autosave shown and retried successfully.');
+
+        const override = process.env.EXAMIDE_SMOKE_COMPOSE_OVERRIDE;
+        if (override) {
+            execFileSync('docker', ['compose', '-p', 'examide-proposal-smoke', '-f', 'docker-compose.yml',
+                '-f', override, 'restart', 'backend'], { stdio: 'inherit' });
+            await waitForBackend();
+        }
+        await student.reload();
+        await student.waitForFunction(code => typeof canEdit === 'function' && canEdit()
+            && monacoEditor?.getValue() === code, firstCode);
+        console.log(override ? 'Draft restored after backend restart.' : 'Draft restored after reload.');
+
+        const previewStarted = Promise.withResolvers();
+        const releasePreview = Promise.withResolvers();
+        await student.route('**/api/client/test', async route => {
+            previewStarted.resolve();
+            await releasePreview.promise;
+            await route.fulfill({ status: 503, json: { error: 'Stale preview response' } });
+        });
+        await student.locator('#btnRunCode').click();
+        try {
+            await waitForRequest(previewStarted, 'Preview');
+            await student.locator('#tab-1').click();
+        } finally {
+            releasePreview.resolve();
+        }
+        await student.waitForFunction(() => pendingPreview === null);
+        assert(!(await student.locator('#outputBody').innerText()).includes('Stale preview response'));
+        await student.unroute('**/api/client/test');
+        await student.locator('#tab-0').click();
+        await student.locator('#btnRunCode').click();
+        await student.waitForFunction(() => document.getElementById('outputBody').innerText.includes('hello'));
+
+        const submitStarted = Promise.withResolvers();
+        const releaseSubmit = Promise.withResolvers();
+        await student.route('**/api/client/submit', async route => {
+            submitStarted.resolve();
+            await releaseSubmit.promise;
+            await route.continue();
+        });
+        await student.locator('.btn-finish-exam').click();
+        await student.locator('.btn-confirm-finish').click();
+        try {
+            await waitForRequest(submitStarted, 'Submission');
+            await student.evaluate(() => doPoll());
+            assert(await student.locator('.btn-finish-exam').isDisabled());
+            assert(await student.evaluate(() => monacoEditor.getRawOptions().readOnly));
+        } finally {
+            releaseSubmit.resolve();
+        }
+        await student.locator('#overlayEnded').waitFor({ state: 'visible' });
+        console.log('Stale preview discarded and editor stayed locked through submission.');
+
+        const second = await browser.newContext();
+        await second.request.post(base + '/login', {
+            form: { ogrenci_no: secondId, ad: 'Second', soyad: 'Lab', bolum: 'CS', sinif: '1' },
+        });
+        const secondSave = await second.request.post(base + '/api/client/save_code', {
+            data: { exam_id: examId, question_id: 'q1', code: secondCode },
+        });
+        assert.equal(secondSave.status(), 200);
+        await operator.evaluate(() => fetchStudents());
+        await operator.locator('#tableAccordion > .accordion-header').click();
+        const firstRow = operator.locator('#studentList tr').filter({ hasText: firstId });
+        const secondRow = operator.locator('#studentList tr').filter({ hasText: secondId });
+        assert.equal(await firstRow.locator('.student-name').textContent(), firstName);
+        assert.equal(await firstRow.locator('.student-name lab').count(), 0);
+
+        const playbackStarted = Promise.withResolvers();
+        const releasePlayback = Promise.withResolvers();
+        await operator.route('**/student/' + firstId + '/live_code?*', async route => {
+            playbackStarted.resolve();
+            await releasePlayback.promise;
+            await route.fulfill({ json: { q1: { code: 'stale playback response' } } });
+        });
+        await firstRow.locator('button').click();
+        try {
+            await waitForRequest(playbackStarted, 'Playback');
+            await secondRow.locator('button').click();
+            await operator.waitForFunction(code => document.getElementById('playbackCode').value === code, secondCode);
+        } finally {
+            releasePlayback.resolve();
+        }
+        await operator.waitForFunction(name => document.getElementById('playbackStatus').textContent.includes(name), secondName);
+        await operator.waitForTimeout(100);
+        assert.equal(await operator.locator('#playbackCode').inputValue(), secondCode);
+        await operator.locator('#btnModeHistory').click();
+        await operator.waitForFunction(code => document.getElementById('playbackCode').value === code
+            && document.getElementById('playbackStatus').textContent.includes('Geçmiş'), secondCode);
+
+        await operator.evaluate(() => endExam());
+        await operator.waitForFunction(() => examState === 'ended');
+        await start({ ...exam, exam_id: examId + '_next', name: 'Second sitting' });
+        assert(await operator.locator('#playbackAccordion').isHidden());
+        assert.deepEqual(external, []);
+        assert.deepEqual(errors, []);
+        console.log('Browser regressions passed: autosave retry, recovery, stale preview, submission lock, safe text, playback and consecutive sittings.');
+    } finally {
+        await operator.evaluate(() => fetch('/api/admin/end_exam', { method: 'POST' })).catch(() => {});
+        await browser.close();
+    }
+}
+
+main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

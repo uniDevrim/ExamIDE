@@ -83,6 +83,8 @@ python -m tests.review_scenarios
 
 Canlı testler için `EXAMIDE_ADMIN_TOKEN` değerini çalıştıran kabuğa ekleyin ve sentetik bir deneme kurulumu kullanın. `live_smoke.py` ile araştırma dışa aktarımı da `--research` seçeneğiyle denenebilir. Yük deneyi argument olarak kaydedilen stratejiye karşılık gelen `EXAMIDE_EXECUTION_STRATEGY` ile başlatılmış sunucuda çalıştırılır. 10, 30, 60 ve 90 istemcili her hücrede varsayılan olarak üç ısınma ve 30 ölçüm turu vardır. Tek kaynak IP üzerinden yürütülen deneylerde Nginx hız sınırının etkisini ayrı ölçün. Grader performansını ölçen çalışmayı ayrılmış Linux ana makinesinde doğrudan backend hizmeti üzerinden yürütün.
 
+Playwright ve Chromium kuruluysa tarayıcı regresyon testi `node tests/browser_smoke.cjs http://127.0.0.1:5083` komutuyla çalışır. Ayrı bir dizindeki `playwright-core` paketi için `EXAMIDE_PLAYWRIGHT_PACKAGE` ile paket yolunu belirtin. `examide-proposal-smoke` adlı sentetik Compose kurulumunun ek yapılandırma dosyası `EXAMIDE_SMOKE_COMPOSE_OVERRIDE` olarak verildiğinde test arka ucu yeniden başlatıp kayıtlı taslağı doğrular.
+
 `python tests/analyze_runs.py cold.csv warm-single.csv warm-batch.csv` aynı dil ve istemci sayısındaki turları karşılaştırır. Çıktı bootstrap aralıklarını, Cliff's delta ve Holm düzeltmeli permütasyon testi değerlerini içerir. Bu analiz başarılı isteklerin gecikmesini kullanır. Hata oranlarını ham CSV dosyalarından ayrıca raporlayın.
 
 ```bash
