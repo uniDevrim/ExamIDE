@@ -65,21 +65,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // Monaco Editor
 // ========================================
 function initMonacoEditor() {
-    require.config({
-        paths: {
-            'vs': 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs'
-        }
-    });
-
-    // Disable web workers (needed for file:// protocol and cross-origin)
-    window.MonacoEnvironment = {
-        getWorkerUrl: function () {
-            return `data:text/javascript;charset=utf-8,${encodeURIComponent(`
-                self.MonacoEnvironment = { baseUrl: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/' };
-                importScripts('https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/base/worker/workerMain.js');
-            `)}`;
-        }
-    };
+    require.config({ paths: { vs: '/vendor/monaco/vs' } });
 
     require(['vs/editor/editor.main'], function () {
         const q = questions && questions.length > 0 ? questions[currentQuestion] : null;

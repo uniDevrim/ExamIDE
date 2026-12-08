@@ -15,3 +15,9 @@ grader/temp_submissions/
 grader/timemachine.db
 .idea/
 grader/history/
+grader/timemachine.db-*
+frontend_client/vendor/
+frontend-assets/node_modules/
+.npm-cache/
+.test-venv/
+.uv-cache/

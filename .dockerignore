@@ -1,0 +1,17 @@
+.git
+.env
+**/.env
+.idea
+.vscode
+.npm-cache
+.test-venv
+.uv-cache
+**/__pycache__
+frontend-assets/node_modules
+frontend_client/vendor
+frontend_client/config.js
+to-do.txt
+grader/history
+grader/submissions
+grader/test_cases
+grader/timemachine.db*
