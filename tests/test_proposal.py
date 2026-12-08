@@ -110,6 +110,24 @@ class ExamFlow(unittest.TestCase):
         self.assertIn("std::string add_offset(std::vector<int> values)", questions["1"]["starter_code"])
         self.assertEqual(questions["2"]["starter-code"]["cpp"], "")
 
+    def test_cpp_import_rejects_bad_declarations_but_accepts_template_commas(self):
+        for malformed in ("int, string", "std::vector<>", "std::vector<int,>", "int?", "int[2]"):
+            with self.subTest(malformed=malformed):
+                definition = deepcopy(EXAM)
+                question = definition["questions"]["1"]
+                question["return_type"] = malformed
+                response = self.admin_post("start_exam", {"exam_data": definition, "language": "cpp"})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("Question 1: invalid return_type", response.json["error"])
+        question["return_type"] = "int"
+        question["parameters"] = [{"name": "values", "type": "int, string"}]
+        response = self.admin_post("start_exam", {"exam_data": definition, "language": "cpp"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("parameters.type", response.json["error"])
+        question["parameters"][0]["type"] = "std::pair<int, std::vector<int>>"
+        response = self.admin_post("start_exam", {"exam_data": definition, "language": "cpp"})
+        self.assertEqual(response.status_code, 200)
+
     def test_exam_rejects_variant_that_passes_only_for_some_draws(self):
         definition = unsafe_variant_exam()
         questions_for(definition, "validation", "validation")

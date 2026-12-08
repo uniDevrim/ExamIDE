@@ -19,7 +19,7 @@ class InvalidQuestion(ValueError):
     pass
 
 
-def valid_type(value, *, optional=False):
+def valid_type(value, *, optional=False, language=None):
     if not isinstance(value, str) or len(value) > 128:
         return False
     value = value.strip()
@@ -27,12 +27,27 @@ def valid_type(value, *, optional=False):
         return optional
     if not TYPE.fullmatch(value):
         return False
+    if language == "cpp" and ("?" in value or "." in value):
+        return False
     brackets = []
+    previous = ""
     for character in value:
         if character in "<[":
             brackets.append(character)
-        elif character in ">]" and (not brackets or brackets.pop() != {">": "<", "]": "["}[character]):
-            return False
+        elif character == ",":
+            if not brackets or (language == "cpp" and brackets[-1] != "<"):
+                return False
+            if brackets[-1] == "<" and previous in ("<", ","):
+                return False
+        elif character in ">]":
+            if not brackets or brackets.pop() != {">": "<", "]": "["}[character]:
+                return False
+            if character == ">" and previous in ("<", ","):
+                return False
+            if character == "]" and language == "cpp" and previous != "[":
+                return False
+        if not character.isspace():
+            previous = character
     return not brackets
 
 
@@ -62,9 +77,9 @@ def validate_question(key, question, language):
                 or (language == "python" and keyword.iskeyword(param_name))):
             raise invalid("parameters.name")
         names.add(param_name)
-        if not valid_type(parameter.get("type")) or parameter["type"].strip() == "void":
+        if not valid_type(parameter.get("type"), language=language) or parameter["type"].strip() == "void":
             raise invalid("parameters.type")
-    if not valid_type(question.get("return_type", ""), optional=True):
+    if not valid_type(question.get("return_type", ""), optional=True, language=language):
         raise invalid("return_type")
     for field in ("starter_code", "starter-code"):
         if field in question:
