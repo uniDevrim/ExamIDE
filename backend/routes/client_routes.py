@@ -151,7 +151,8 @@ def submit():
             return jsonify(error="Invalid exam"), 400
         result = tm.grade_result(exam_id, student)
         if result is not None:
-            return jsonify(message="Submitted successfully", grading="complete" if result else "pending")
+            complete = result and result.get("grading") != "needs_review"
+            return jsonify(message="Submitted successfully", grading="complete" if complete else "pending")
         if exam_id != exam.exam_id or exam.exam_state != "running":
             return jsonify(error="Exam has closed"), 403
         try:

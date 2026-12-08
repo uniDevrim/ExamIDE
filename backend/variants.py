@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import keyword
 import math
 import random
 import re
@@ -11,6 +12,88 @@ from .sandbox import LANGUAGES
 
 ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+TYPE = re.compile(r"[A-Za-z_][A-Za-z_0-9.:<>\[\], *&?]*")
+
+
+class InvalidQuestion(ValueError):
+    pass
+
+
+def valid_type(value, *, optional=False):
+    if not isinstance(value, str) or len(value) > 128:
+        return False
+    value = value.strip()
+    if not value:
+        return optional
+    if not TYPE.fullmatch(value):
+        return False
+    brackets = []
+    for character in value:
+        if character in "<[":
+            brackets.append(character)
+        elif character in ">]" and (not brackets or brackets.pop() != {">": "<", "]": "["}[character]):
+            return False
+    return not brackets
+
+
+def validate_question(key, question, language):
+    def invalid(field):
+        return InvalidQuestion(f"Question {key}: invalid {field}")
+
+    if not valid_id(key) or not isinstance(question, dict):
+        raise invalid("question definition")
+    for field in ("title", "description"):
+        if field in question and not isinstance(question[field], str):
+            raise invalid(field)
+    name = question.get("function_name", "")
+    if not isinstance(name, str) or (name and (
+        not NAME.fullmatch(name) or (language == "python" and keyword.iskeyword(name))
+    )):
+        raise invalid("function_name")
+    parameters = question.get("parameters", [])
+    if not isinstance(parameters, list):
+        raise invalid("parameters")
+    names = set()
+    for parameter in parameters:
+        if not isinstance(parameter, dict):
+            raise invalid("parameters")
+        param_name = parameter.get("name")
+        if (not isinstance(param_name, str) or not NAME.fullmatch(param_name) or param_name in names
+                or (language == "python" and keyword.iskeyword(param_name))):
+            raise invalid("parameters.name")
+        names.add(param_name)
+        if not valid_type(parameter.get("type")) or parameter["type"].strip() == "void":
+            raise invalid("parameters.type")
+    if not valid_type(question.get("return_type", ""), optional=True):
+        raise invalid("return_type")
+    for field in ("starter_code", "starter-code"):
+        if field in question:
+            starter = question[field]
+            if not isinstance(starter, str) and not (
+                isinstance(starter, dict) and all(lang in LANGUAGES and isinstance(code, str)
+                                                      for lang, code in starter.items())
+            ):
+                raise invalid(field)
+    timeout = question.get("run-time-limit", 10)
+    try:
+        valid_timeout = type(timeout) in (str, int, float) and 1 <= int(timeout) <= 10
+    except (ValueError, OverflowError):
+        valid_timeout = False
+    if not valid_timeout:
+        raise invalid("run-time-limit")
+    points = question.get("points", 0)
+    if type(points) not in (int, float) or not 0 <= points <= 10000:
+        raise invalid("points")
+    tests = question.get("test-cases", [])
+    if not isinstance(tests, list) or len(tests) > 50 or any(
+        not isinstance(test, dict) or "input" not in test or not ({"expected", "output"} & test.keys())
+        for test in tests
+    ):
+        raise invalid("test-cases")
+    try:
+        json.dumps(tests, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise invalid("test-cases") from exc
 
 
 def valid_id(value):
@@ -118,21 +201,6 @@ def validate_exam(exam, language):
     if not isinstance(questions, dict) or not 1 <= len(questions) <= 40:
         raise ValueError("Exam must have between 1 and 40 questions")
     for key, question in questions.items():
-        if not valid_id(key) or not isinstance(question, dict):
-            raise ValueError("Invalid question")
-        name = question.get("function_name")
-        if name and (not isinstance(name, str) or not NAME.fullmatch(name)):
-            raise ValueError("Invalid function name")
-        timeout = question.get("run-time-limit", 10)
-        if type(timeout) not in (str, int, float) or not 1 <= int(timeout) <= 10:
-            raise ValueError("Question runtime must be between 1 and 10 seconds")
-        points = question.get("points", 0)
-        if type(points) not in (int, float) or not math.isfinite(points) or not 0 <= points <= 10000:
-            raise ValueError("Invalid question points")
-        tests = question.get("test-cases", [])
-        if not isinstance(tests, list) or len(tests) > 50 or any(
-            not isinstance(test, dict) or "input" not in test or not ({"expected", "output"} & test.keys())
-            for test in tests
-        ):
-            raise ValueError("Invalid test cases")
-    questions_for(exam, "validation", "validation")
+        validate_question(key, question, language)
+    for key, question in questions_for(exam, "validation", "validation").items():
+        validate_question(key, question, language)

@@ -40,6 +40,8 @@ def compare_output(actual, expected):
     if type(actual) is bool or type(expected) is bool:
         return type(actual) is type(expected) and actual == expected
     if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        if type(expected) is int:
+            return actual == expected
         try:
             return math.isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-8)
         except OverflowError:

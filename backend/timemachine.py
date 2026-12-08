@@ -365,8 +365,11 @@ def grade_result(exam_id, student_no):
 
 def finish_grade(exam_id, student_no, result):
     with _lock, closing(_get_conn()) as conn, conn:
-        conn.execute("UPDATE grade_jobs SET result = ?, work = '{}' WHERE exam_id = ? AND student_no = ?",
-                     (json.dumps(result), exam_id, student_no))
+        conn.execute("""
+            UPDATE grade_jobs
+            SET result = ?, work = CASE WHEN ? THEN work ELSE '{}' END
+            WHERE exam_id = ? AND student_no = ?
+        """, (json.dumps(result), result.get("grading") == "needs_review", exam_id, student_no))
 
 
 def delay_grade(exam_id, student_no):

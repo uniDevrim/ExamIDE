@@ -67,10 +67,23 @@ def smoke(base, token, language, research=False):
     for asset in ("/vendor/bootstrap/js/bootstrap.bundle.min.js", "/vendor/monaco/vs/loader.js",
                   "/vendor/monaco/vs/base/worker/workerMain.js", "/vendor/bootstrap-icons/fonts/bootstrap-icons.woff2"):
         check(student.get(base + asset, timeout=10))
-    check(admin.post(control + "/start_exam", json={"exam_data": load_exam(language, exam_id)}, timeout=10))
+    definition = load_exam(language, exam_id)
+    definition["questions"]["3"] = {
+        "title": "Starter smoke test", "function_name": "display", "return_type": "string",
+        "parameters": [{"name": "values", "type": "int[]"}],
+        "test-cases": [{"input": [[1, 2]], "expected": "1, 2"}],
+    }
+    check(admin.post(control + "/start_exam", json={"exam_data": definition}, timeout=10))
     try:
         running = check(student.get(client + "/exam/status", timeout=10)).json()
         assert running["exam"]["exam_id"] == exam_id and "271828" not in str(running), running
+        starter = running["questions"]["3"]["starter_code"]
+        stub = check(student.post(client + "/test", json={
+            "question_id": "q3", "code": starter, "exam_id": exam_id,
+        }, timeout=90)).json()["results"][0]
+        assert stub["error_type"] == "runtime" and "not implement" in stub["error_message"].lower().replace(
+            "notimplemented", "not implemented"
+        ), stub
         if research:
             check(student.post(client + "/research_consent", json={"exam_id": exam_id, "consent": True}, timeout=10), 204)
         if language == "python":
@@ -98,7 +111,7 @@ def smoke(base, token, language, research=False):
         for attempt in range(60):
             result = check(admin.get(f"{control}/exam/{exam_id}/results", timeout=10)).json()
             if result and "score" in result[0]:
-                assert result[0]["score"] == 100 and result[0]["passed_tests"] == 4, result
+                assert result[0]["score"] == 100 and result[0]["passed_tests"] == 4 and result[0]["total_tests"] == 5, result
                 break
             time.sleep(1)
         else:

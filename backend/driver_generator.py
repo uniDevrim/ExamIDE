@@ -30,14 +30,11 @@ def _map_cpp_type(t: Optional[str]) -> str:
         return mapping[low]
 
     # std::vector desteği (örn: list<int>, vector<int>, int[])
-    if low.startswith("vector<") or low.startswith("std::vector<"):
-        return t if t.startswith("std::") else f"std::{t}"
-    if low.startswith("list<"):
-        inner = t[5:-1]
-        return f"std::vector<{_map_cpp_type(inner)}>"
     if low.endswith("[]"):
-        inner = t[:-2]
-        return f"std::vector<{_map_cpp_type(inner)}>"
+        return f"std::vector<{_map_cpp_type(t[:-2])}>"
+    for prefix in ("vector<", "std::vector<", "list<"):
+        if low.startswith(prefix) and low.endswith(">"):
+            return f"std::vector<{_map_cpp_type(t[len(prefix):-1])}>"
 
     return t
 
@@ -432,8 +429,7 @@ def generate_starter_code(lang: str, function_name: str, parameters: List[Dict[s
     lang = (lang or "").lower().strip()
     if lang in ("python", "py"):
         params_str = ", ".join([p.get("name", f"param{i}") for i, p in enumerate(parameters)])
-        ret_hint = f" -> {return_type}" if return_type else ""
-        return f"def {function_name}({params_str}){ret_hint}:\n    pass\n"
+        return f'def {function_name}({params_str}):\n    raise NotImplementedError("Not implemented")\n'
 
     elif lang in ("cpp", "c++", "c"):
         cpp_ret = _map_cpp_type(return_type) if return_type else "void"
@@ -446,17 +442,18 @@ def generate_starter_code(lang: str, function_name: str, parameters: List[Dict[s
         return (
             f"#include <iostream>\n"
             f"#include <vector>\n"
-            f"#include <string>\n\n"
+            f"#include <string>\n"
+            f"#include <stdexcept>\n\n"
             f"{cpp_ret} {function_name}({params_str}) {{\n"
-            f"    // Kodunuzu buraya yazın\n"
+            f'    throw std::logic_error("Not implemented");\n'
             f"}}\n"
         )
 
     elif lang in ("csharp", "c#", "cs"):
-        cs_ret = return_type or "void"
+        cs_ret = _map_csharp_type(return_type or "void")
         cs_params = []
         for i, p in enumerate(parameters):
-            p_type = p.get("type", "int")
+            p_type = _map_csharp_type(p.get("type", "int"))
             p_name = p.get("name", f"param{i}")
             cs_params.append(f"{p_type} {p_name}")
         params_str = ", ".join(cs_params)
@@ -467,9 +464,20 @@ def generate_starter_code(lang: str, function_name: str, parameters: List[Dict[s
             f"{{\n"
             f"    public static {cs_ret} {function_name}({params_str})\n"
             f"    {{\n"
-            f"        // Kodunuzu buraya yazın\n"
+            f"        throw new NotImplementedException();\n"
             f"    }}\n"
             f"}}\n"
         )
 
     return ""
+
+
+def _map_csharp_type(name: str) -> str:
+    name = name.strip()
+    lowered = name.lower()
+    if lowered.endswith("[]"):
+        return _map_csharp_type(name[:-2]) + "[]"
+    for prefix in ("list<", "vector<", "std::vector<"):
+        if lowered.startswith(prefix) and lowered.endswith(">"):
+            return f"List<{_map_csharp_type(name[len(prefix):-1])}>"
+    return {"boolean": "bool", "str": "string"}.get(lowered, name)

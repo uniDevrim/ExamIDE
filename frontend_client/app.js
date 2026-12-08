@@ -841,7 +841,7 @@ function _loadQuestionsFromApi(questionsObj, examData, order) {
     order.forEach(key => {
         const q = questionsObj[key];
         const funcName = q.function_name || '';
-        const parameters = q.parameters || [];
+        const parameters = Array.isArray(q.parameters) ? q.parameters : [];
         const returnType = q.return_type || '';
         const visibleTests = q['test-cases'] || [];
         const totalTests = q.total_tests !== undefined ? q.total_tests : visibleTests.length;
@@ -863,21 +863,14 @@ function _loadQuestionsFromApi(questionsObj, examData, order) {
             };
         });
 
-        // Starter code: Eğer fonksiyon adı tanımlıysa generateStarterCode üret, yoksa eski şablon
-        let pyStarter = funcName ? generateStarterCode('python', funcName, parameters, returnType) : '# Kodunuzu buraya yazın\n';
-        let cppStarter = funcName ? generateStarterCode('cpp', funcName, parameters, returnType) : '#include <iostream>\nusing namespace std;\n\nint main() {\n    // Kodunuzu buraya yazın\n    return 0;\n}\n';
-        let csStarter = funcName ? generateStarterCode('csharp', funcName, parameters, returnType) : 'using System;\n\npublic class Program {\n    public static void Main() {\n        // Kodunuzu buraya yazın\n    }\n}\n';
-
-        if (q['starter-code'] || q['starter_code']) {
-            const sc = q['starter-code'] || q['starter_code'];
-            if (typeof sc === 'string') {
-                pyStarter = sc; cppStarter = sc; csStarter = sc;
-            } else if (typeof sc === 'object') {
-                if (sc.python) pyStarter = sc.python;
-                if (sc.cpp) cppStarter = sc.cpp;
-                if (sc.csharp) csStarter = sc.csharp;
-            }
-        }
+        const defaults = {
+            python: '# Kodunuzu buraya yazın\n',
+            cpp: '#include <iostream>\nusing namespace std;\n\nint main() {\n    // Kodunuzu buraya yazın\n    return 0;\n}\n',
+            csharp: 'using System;\n\npublic class Program {\n    public static void Main() {\n        // Kodunuzu buraya yazın\n    }\n}\n',
+        };
+        const supplied = q.starter_code ?? q['starter-code'];
+        const starter = typeof supplied === 'object' ? supplied?.[lang] : supplied;
+        if (typeof starter === 'string') defaults[lang] = starter;
 
         questions.push({
             id: key,
@@ -896,11 +889,7 @@ function _loadQuestionsFromApi(questionsObj, examData, order) {
                 `Çalışma süresi sınırı: ${q['run-time-limit']} saniye`,
                 `Bellek sınırı: ${q['memory-limit']} MB`,
             ],
-            starterCode: {
-                python: pyStarter,
-                cpp: cppStarter,
-                csharp: csStarter
-            }
+            starterCode: defaults,
         });
     });
 
@@ -965,25 +954,4 @@ async function restoreCodesFromTimeMachine() {
     } finally {
         if (examId === currentExamId) restoring = false;
     }
-}
-
-// ========================================
-// Starter Code Generator
-// ========================================
-function generateStarterCode(lang, functionName, parameters = [], returnType = '') {
-    const l = (lang || 'python').toLowerCase().trim();
-    if (l === 'python' || l === 'py') {
-        const params = parameters.map((p, i) => p.name || `param${i}`).join(', ');
-        const ret = returnType ? ` -> ${returnType}` : '';
-        return `def ${functionName}(${params})${ret}:\n    # Kodunuzu buraya yazın\n    pass\n`;
-    } else if (l === 'cpp' || l === 'c++') {
-        const ret = returnType || 'void';
-        const params = parameters.map((p, i) => `${p.type || 'int'} ${p.name || `param${i}`}`).join(', ');
-        return `#include <iostream>\n#include <vector>\n#include <string>\n\n${ret} ${functionName}(${params}) {\n    // Kodunuzu buraya yazın\n}\n`;
-    } else if (l === 'csharp' || l === 'c#' || l === 'cs') {
-        const ret = returnType || 'void';
-        const params = parameters.map((p, i) => `${p.type || 'int'} ${p.name || `param${i}`}`).join(', ');
-        return `using System;\nusing System.Collections.Generic;\n\npublic class Solution\n{\n    public static ${ret} ${functionName}(${params})\n    {\n        // Kodunuzu buraya yazın\n    }\n}\n`;
-    }
-    return '';
 }

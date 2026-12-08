@@ -12,8 +12,9 @@ import time
 from datetime import datetime, timezone
 
 from . import timemachine as tm
+from .driver_generator import generate_starter_code
 from .sandbox import Sandbox
-from .variants import duration_seconds, questions_for, validate_exam
+from .variants import InvalidQuestion, duration_seconds, questions_for, validate_exam, validate_question
 
 
 class ExamManager:
@@ -187,6 +188,21 @@ class ExamManager:
                 questions[key].update({"test-cases": tests[:2], "total_tests": len(tests),
                                        "memory-limit": 128})
                 questions[key].setdefault("run-time-limit", 10)
+                name = question.get("function_name")
+                if student and name:
+                    try:
+                        validate_question(key, question, self.active_language)
+                    except InvalidQuestion:
+                        continue
+                    starter = question.get("starter-code", question.get("starter_code"))
+                    if isinstance(starter, dict):
+                        starter = starter.get(self.active_language)
+                    if starter is None:
+                        starter = generate_starter_code(self.active_language, name,
+                                                        question.get("parameters", []),
+                                                        question.get("return_type", ""))
+                    questions[key].pop("starter-code", None)
+                    questions[key]["starter_code"] = starter
             meta = {key: exam[key] for key in ("name", "description", "time") if key in exam}
             if exam:
                 meta.update(exam_id=self.exam_id, language=self.active_language)
@@ -216,6 +232,15 @@ class ExamManager:
 
     def grade_submission(self, student, work):
         started = time.perf_counter()
+        try:
+            for key, question in work["questions"].items():
+                validate_question(key, question, work["language"])
+        except InvalidQuestion as error:
+            return {
+                "student_id": student, "submitted_at": work["submitted_at"], "grading": "needs_review",
+                "grading_error": str(error),
+                "questions": [{"question_id": key, "code": code} for key, code in work["answers"].items()],
+            }
         questions = []
         for key, question in work["questions"].items():
             question_id = f"q{key}"

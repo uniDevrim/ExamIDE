@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -70,6 +71,51 @@ class ExamFlow(unittest.TestCase):
         self.assertEqual(self.student.get("/api/admin/students").status_code, 403)
         self.assertEqual(self.admin.post("/api/admin/start_exam", json={}).status_code, 403)
         self.assertEqual(self.student.post("/api/client/save_code", json=[]).status_code, 400)
+
+    def test_exam_rejects_malformed_question_fields_before_start(self):
+        for field, value in (
+            ("parameters", {"n": "int"}), ("parameters", [{"name": "invalid name", "type": "int"}]),
+            ("parameters", [{"name": "values", "type": "int["}]),
+            ("return_type", ["int"]), ("starter_code", {"cpp": 7}), ("starter-code", False),
+        ):
+            with self.subTest(field=field, value=value):
+                definition = deepcopy(EXAM)
+                definition["questions"]["1"][field] = value
+                response = self.admin_post("start_exam", {"exam_data": definition, "language": "cpp"})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("Question 1", response.json["error"])
+                self.assertIn(field, response.json["error"])
+                self.assertEqual(pool_manager.exam_state, "idle")
+
+    def test_server_supplies_starter_and_preserves_explicit_override(self):
+        definition = deepcopy(EXAM)
+        definition["questions"]["1"].update(
+            parameters=[{"name": "values", "type": "int[]"}], return_type="string",
+        )
+        definition["questions"]["2"]["starter-code"] = {"cpp": ""}
+        response = self.admin_post("start_exam", {"exam_data": definition, "language": "cpp"})
+        self.assertEqual(response.status_code, 200)
+        questions = self.student.get("/api/client/exam/status").json["questions"]
+        self.assertIn("std::string add_offset(std::vector<int> values)", questions["1"]["starter_code"])
+        self.assertEqual(questions["2"]["starter-code"]["cpp"], "")
+
+    def test_invalid_legacy_grade_is_retained_for_review(self):
+        self.start()
+        exam, student = EXAM["exam_id"], "12345"
+        work = pool_manager.grade_work(student, {"q1": "student draft"})
+        work["questions"]["1"] = {**work["questions"]["1"], "parameters": {"n": "int"}}
+        tm.enqueue_grade(exam, student, work)
+        with patch.object(pool_manager.sandbox, "grade") as grade:
+            result = pool_manager.grade_submission(student, work)
+            grade.assert_not_called()
+        tm.finish_grade(exam, student, result)
+        self.assertEqual(tm.grade_result(exam, student)["grading"], "needs_review")
+        self.assertIn("Question 1", result["grading_error"])
+        self.assertEqual(result["questions"][0]["code"], "student draft")
+        self.assertIsNone(tm.next_grade())
+        with closing(sqlite3.connect(self.database)) as conn:
+            stored = conn.execute("SELECT work FROM grade_jobs").fetchone()[0]
+        self.assertEqual(json.loads(stored)["answers"], {"q1": "student draft"})
 
     def test_recovery_keeps_deletion_pause_and_variant(self):
         self.start()
@@ -204,6 +250,10 @@ class GraderBoundary(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_results(good.replace(b"null", b"NaN"), "nonce", 1)
         self.assertTrue(compare_output({"list": [1.000001]}, {"list": [1.0]}))
+        self.assertFalse(compare_output({"list": [1_000_000_001]}, {"list": [1_000_000_000]}))
+        self.assertFalse(compare_output("1000000001", 1_000_000_000))
+        self.assertFalse(compare_output(1_000_000_001.0, 1_000_000_000))
+        self.assertTrue(compare_output(1_000_000_000.0, 1_000_000_000))
         self.assertFalse(compare_output(True, 1))
         self.assertTrue(compare_output('  hello\r\n', 'hello'))
 
