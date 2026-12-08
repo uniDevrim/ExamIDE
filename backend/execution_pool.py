@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from . import timemachine as tm
 from .driver_generator import generate_starter_code
 from .sandbox import Sandbox
-from .variants import InvalidQuestion, duration_seconds, questions_for, validate_exam, validate_question
+from .variants import (InvalidQuestion, duration_seconds, questions_for, validate_exam,
+                       validate_question, validate_question_metadata)
 
 
 class ExamManager:
@@ -208,7 +209,7 @@ class ExamManager:
                 name = question.get("function_name")
                 if student and name:
                     try:
-                        validate_question(key, question, self.active_language)
+                        validate_question_metadata(key, question, self.active_language)
                     except InvalidQuestion:
                         continue
                     starter = question.get("starter-code", question.get("starter_code"))

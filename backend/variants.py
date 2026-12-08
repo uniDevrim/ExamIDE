@@ -51,7 +51,7 @@ def valid_type(value, *, optional=False, language=None):
     return not brackets
 
 
-def validate_question(key, question, language):
+def validate_question_metadata(key, question, language):
     def invalid(field):
         return InvalidQuestion(f"Question {key}: invalid {field}")
 
@@ -99,16 +99,20 @@ def validate_question(key, question, language):
     points = question.get("points", 0)
     if type(points) not in (int, float) or not 0 <= points <= 10000:
         raise invalid("points")
+
+
+def validate_question(key, question, language):
+    validate_question_metadata(key, question, language)
     tests = question.get("test-cases", [])
     if not isinstance(tests, list) or len(tests) > 50 or any(
         not isinstance(test, dict) or "input" not in test or not ({"expected", "output"} & test.keys())
         for test in tests
     ):
-        raise invalid("test-cases")
+        raise InvalidQuestion(f"Question {key}: invalid test-cases")
     try:
         json.dumps(tests, allow_nan=False)
     except (ValueError, TypeError) as exc:
-        raise invalid("test-cases") from exc
+        raise InvalidQuestion(f"Question {key}: invalid test-cases") from exc
 
 
 def valid_id(value):

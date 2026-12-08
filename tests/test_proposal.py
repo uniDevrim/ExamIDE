@@ -110,6 +110,20 @@ class ExamFlow(unittest.TestCase):
         self.assertIn("std::string add_offset(std::vector<int> values)", questions["1"]["starter_code"])
         self.assertEqual(questions["2"]["starter-code"]["cpp"], "")
 
+    def test_status_polls_do_not_revalidate_or_expose_private_tests(self):
+        self.start()
+        with patch("backend.variants.json", wraps=json) as variant_json:
+            for _ in range(3):
+                status = self.student.get("/api/client/exam/status")
+                self.assertEqual(status.status_code, 200)
+                question = status.json["questions"]["1"]
+                self.assertEqual(len(question["test-cases"]), 2)
+                self.assertEqual(question["total_tests"], 3)
+                self.assertNotIn("PRIVATE_EXPECTED_529", status.get_data(as_text=True))
+                self.assertIn("def add_offset", question["starter_code"])
+            self.assertFalse(any(call.kwargs.get("allow_nan") is False
+                                 for call in variant_json.dumps.call_args_list))
+
     def test_cpp_import_rejects_bad_declarations_but_accepts_template_commas(self):
         for malformed in ("int, string", "std::vector<>", "std::vector<int,>", "int?", "int[2]"):
             with self.subTest(malformed=malformed):
