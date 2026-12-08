@@ -15,6 +15,7 @@ from backend import create_app, timemachine as tm
 from backend.execution_pool import ExamManager, pool_manager
 from backend.process_review import pseudonym, review_flags
 from backend.sandbox import OutputLimitExceeded, Sandbox, SandboxUnavailable, compare_output, container_config, parse_results
+from backend.variants import questions_for
 
 
 EXAM = {
@@ -36,6 +37,16 @@ EXAM = {
         "2": {"points": 60, "test-cases": [{"input": "hello", "expected": "hello"}]},
     },
 }
+
+
+def unsafe_variant_exam():
+    exam = deepcopy(EXAM)
+    exam["questions"]["1"]["variables"] = {"offset": [1, 1_000_000]}
+    exam["questions"]["1"]["test-cases"] = [{
+        "input": ["${offset}"], "expected": "${result}",
+        "variables": {"result": {"multiply": ["offset", 1357]}},
+    }]
+    return exam
 
 
 class ExamFlow(unittest.TestCase):
@@ -98,6 +109,32 @@ class ExamFlow(unittest.TestCase):
         questions = self.student.get("/api/client/exam/status").json["questions"]
         self.assertIn("std::string add_offset(std::vector<int> values)", questions["1"]["starter_code"])
         self.assertEqual(questions["2"]["starter-code"]["cpp"], "")
+
+    def test_exam_rejects_variant_that_passes_only_for_some_draws(self):
+        definition = unsafe_variant_exam()
+        questions_for(definition, "validation", "validation")
+        response = self.admin.post("/api/admin/start_exam", data=json.dumps({"exam_data": definition, "language": "python"}),
+                                   content_type="application/json", headers=self.csrf)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Question 1", response.json["error"])
+        self.assertIn("out-of-range", response.json["error"])
+        self.assertEqual(pool_manager.exam_state, "idle")
+
+    def test_legacy_variant_error_does_not_block_ending_or_discard_drafts(self):
+        definition = {**unsafe_variant_exam(), "_variant_seed": "4"}
+        exam_id = definition["exam_id"]
+        tm.save_exam_session(exam_id, "running", "python", json.dumps(definition),
+                             datetime.now(timezone.utc), None, 0, new_exam=True)
+        pool_manager.restore()
+        self.assertEqual(self.save({"q1": "keep my answer"}).status_code, 200)
+        self.assertEqual(self.student.get("/api/client/exam/status").status_code, 409)
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        self.assertEqual(tm.load_exam_session()["state"], "ended")
+        queued_exam, student, work = tm.next_grade()
+        self.assertEqual(queued_exam, exam_id)
+        result = pool_manager.grade_submission(student, work)
+        self.assertEqual(result["grading"], "needs_review")
+        self.assertEqual(result["questions"], [{"question_id": "q1", "code": "keep my answer"}])
 
     def test_invalid_legacy_grade_is_retained_for_review(self):
         self.start()

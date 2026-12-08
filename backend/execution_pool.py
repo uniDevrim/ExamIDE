@@ -183,7 +183,10 @@ class ExamManager:
 
     def student_questions(self, student):
         seed = self.exam_data.get("_variant_seed", self.exam_id)
-        return questions_for(self.exam_data, student, seed)
+        try:
+            return questions_for(self.exam_data, student, seed)
+        except (ValueError, KeyError) as exc:
+            raise InvalidQuestion("A question variant could not be resolved") from exc
 
     def get_exam_status(self, student=None):
         with self.lock:
@@ -236,10 +239,15 @@ class ExamManager:
             }
 
     def grade_work(self, student, answers):
-        return {
-            "questions": self.student_questions(student), "answers": answers, "language": self.active_language,
+        work = {
+            "answers": answers, "language": self.active_language,
             "submitted_at": datetime.now(timezone.utc).isoformat(),
         }
+        try:
+            work["questions"] = self.student_questions(student)
+        except InvalidQuestion as error:
+            work["configuration_error"] = str(error)
+        return work
 
     def queue_submission(self, student, answers):
         return tm.save_submission(self.exam_id, student, self.grade_work(student, answers))
@@ -247,6 +255,8 @@ class ExamManager:
     def grade_submission(self, student, work):
         started = time.perf_counter()
         try:
+            if "configuration_error" in work:
+                raise InvalidQuestion(work["configuration_error"])
             for key, question in work["questions"].items():
                 validate_question(key, question, work["language"])
         except InvalidQuestion as error:

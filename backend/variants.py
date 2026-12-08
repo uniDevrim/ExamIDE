@@ -119,29 +119,43 @@ def duration_seconds(value):
     return seconds
 
 
-def values_for(definitions, rng, base=None):
+def _variant_bounds(definitions, base, rng=None):
     if not isinstance(definitions, dict) or len(definitions) > 32:
         raise ValueError("Invalid variant variables")
-    values = dict(base or {})
+    values = dict(base)
     for name, definition in definitions.items():
         if not NAME.fullmatch(name):
             raise ValueError("Invalid variant variable name")
         if isinstance(definition, list) and len(definition) == 2:
             lower, upper = definition
             if type(lower) is type(upper) is int and -1_000_000 <= lower <= upper <= 1_000_000:
-                values[name] = rng.randint(lower, upper)
+                if rng is not None:
+                    lower = upper = rng.randint(lower, upper)
+                values[name] = (lower, upper)
                 continue
         if isinstance(definition, dict) and len(definition) == 1:
             operator, operands = next(iter(definition.items()))
             if operator in {"add", "subtract", "multiply"} and isinstance(operands, list) and len(operands) == 2:
-                left, right = (values.get(item, item) if isinstance(item, str) else item for item in operands)
-                if type(left) is type(right) is int:
-                    computed = {"add": left + right, "subtract": left - right, "multiply": left * right}[operator]
-                    if abs(computed) <= 1_000_000_000:
-                        values[name] = computed
+                left, right = (values.get(item) if isinstance(item, str) else
+                               (item, item) if type(item) is int else None for item in operands)
+                if left is not None and right is not None:
+                    if operator == "add":
+                        bounds = (left[0] + right[0], left[1] + right[1])
+                    elif operator == "subtract":
+                        bounds = (left[0] - right[1], left[1] - right[0])
+                    else:
+                        products = [a * b for a in left for b in right]
+                        bounds = (min(products), max(products))
+                    if max(map(abs, bounds)) <= 1_000_000_000:
+                        values[name] = bounds
                         continue
-        raise ValueError(f"Invalid definition for {name}")
+        raise ValueError(f"Invalid definition or out-of-range values for {name}")
     return values
+
+
+def values_for(definitions, rng, base=None):
+    point_bounds = {key: (value, value) for key, value in (base or {}).items()}
+    return {key: lower for key, (lower, _) in _variant_bounds(definitions, point_bounds, rng).items()}
 
 
 def render(value, variables):
@@ -202,5 +216,11 @@ def validate_exam(exam, language):
         raise ValueError("Exam must have between 1 and 40 questions")
     for key, question in questions.items():
         validate_question(key, question, language)
+        try:
+            bounds = _variant_bounds(question.get("variables", {}), {})
+            for case in question.get("test-cases", []):
+                _variant_bounds(case.get("variables", {}), bounds)
+        except ValueError as exc:
+            raise InvalidQuestion(f"Question {key}: {exc}") from exc
     for key, question in questions_for(exam, "validation", "validation").items():
         validate_question(key, question, language)

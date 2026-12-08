@@ -5,11 +5,16 @@ from flask import Blueprint, current_app, jsonify, request, session
 from .. import timemachine as tm
 from ..execution_pool import pool_manager as exam
 from ..sandbox import LANGUAGES, SandboxUnavailable
-from ..variants import question_key, valid_id
+from ..variants import InvalidQuestion, question_key, valid_id
 
 client_bp = Blueprint("client_bp", __name__)
 CODE_LIMIT = 64 * 1024
 EVENTS = {"focus_lost", "focus_returned", "copy", "cut", "paste"}
+
+
+@client_bp.errorhandler(InvalidQuestion)
+def invalid_variant(_error):
+    return jsonify(error="A question variant requires instructor review"), 409
 
 
 def student_id():
