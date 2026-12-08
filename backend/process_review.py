@@ -30,7 +30,7 @@ def review_flags(records):
                           "question_id": question, "seconds": max(0, round((when - lost_focus).total_seconds()))})
             lost_focus = None
             returned = when
-        elif kind in {"paste", "cut", "copy", "reference"}:
+        elif kind in {"paste", "cut", "copy", "reference", "concurrent_login", "ip_change"}:
             flags.append({"kind": kind, "timestamp": record["timestamp"], "question_id": question})
         if code is None:
             continue

@@ -1,5 +1,5 @@
     <!-- JSON Schema Error Modal -->
-    <div class="json-error-overlay" id="jsonErrorOverlay" onclick="closeJsonErrorModal(event)">
+    <div class="json-error-overlay" id="jsonErrorOverlay" data-click="closeJsonErrorOnBackdrop">
         <div class="json-error-box">
             <div class="json-error-header">
                 <div class="json-error-header-icon">
@@ -44,7 +44,7 @@
                 </div>
             </div>
             <div class="json-error-footer">
-                <button class="btn-json-close" onclick="closeJsonErrorModal()">
+                <button class="btn-json-close" data-click="closeJsonErrorModal">
                     <i class="bi bi-x-lg"></i> Kapat
                 </button>
             </div>

@@ -1,12 +1,12 @@
         <!-- ═══ EXAM CONTROL PANEL (Accordion) ═══ -->
         <div class="accordion-panel open" id="controlAccordion">
-            <div class="accordion-header" onclick="toggleAccordion('controlAccordion')">
+            <div class="accordion-header" data-click="toggleAccordion" data-value="controlAccordion">
                 <div class="accordion-title">
                     <i class="bi bi-sliders2"></i>
                     Sınav Kontrolü
                 </div>
                 <div style="display:flex; align-items:center; gap:15px;">
-                    <div class="exam-state-badge idle" id="examStateBadge" onclick="event.stopPropagation()">
+                    <div class="exam-state-badge idle" id="examStateBadge" data-stop>
                         <span class="state-dot-badge"></span>
                         <span id="examStateText">Bekleniyor</span>
                     </div>
@@ -22,7 +22,7 @@
                             Soru Dosyası (JSON)
                         </div>
                         <div class="upload-dropzone" id="dropzone">
-                            <input type="file" accept=".json" id="jsonFileInput" onchange="handleFileSelect(event)">
+                            <input type="file" accept=".json" id="jsonFileInput" data-change="examFile">
                             <div class="upload-icon"><i class="bi bi-cloud-arrow-up"></i></div>
                             <div class="upload-hint">
                                 <strong>Dosya seçin</strong> veya buraya sürükleyin<br>
@@ -35,7 +35,7 @@
                                 <div class="file-loaded-name" id="fileLoadedName">sorular.json</div>
                                 <div class="file-loaded-meta" id="fileLoadedMeta">— soru yüklendi</div>
                             </div>
-                            <button class="btn-remove-file" onclick="removeFile()" title="Dosyayı Kaldır"><i class="bi bi-x-lg"></i></button>
+                            <button class="btn-remove-file" data-click="removeFile" title="Dosyayı Kaldır"><i class="bi bi-x-lg"></i></button>
                         </div>
                     </div>
                     <!-- Actions Section -->
@@ -49,10 +49,10 @@
                             <div id="rosterStatus" class="small mt-2" role="status"></div>
                         </form>
                         <div class="actions-grid">
-                            <button class="btn-exam btn-start" id="btnStart" onclick="startExam()" disabled><i class="bi bi-play-fill"></i> Sınavı Başlat</button>
-                            <button class="btn-exam btn-pause" id="btnPause" onclick="pauseExam()" disabled><i class="bi bi-pause-fill"></i> Duraklat</button>
-                            <button class="btn-exam btn-resume" id="btnResume" onclick="resumeExam()" disabled><i class="bi bi-skip-forward-fill"></i> Devam Et</button>
-                            <button class="btn-exam btn-end" id="btnEnd" onclick="confirmEndExam()" disabled><i class="bi bi-stop-fill"></i> Sınavı Bitir</button>
+                            <button class="btn-exam btn-start" id="btnStart" data-click="startExam" disabled><i class="bi bi-play-fill"></i> Sınavı Başlat</button>
+                            <button class="btn-exam btn-pause" id="btnPause" data-click="pauseExam" disabled><i class="bi bi-pause-fill"></i> Duraklat</button>
+                            <button class="btn-exam btn-resume" id="btnResume" data-click="resumeExam" disabled><i class="bi bi-skip-forward-fill"></i> Devam Et</button>
+                            <button class="btn-exam btn-end" id="btnEnd" data-click="confirmEndExam" disabled><i class="bi bi-stop-fill"></i> Sınavı Bitir</button>
                         </div>
                     </div>
                 </div>

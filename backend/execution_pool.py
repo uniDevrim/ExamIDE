@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from . import timemachine as tm
 from .driver_generator import generate_starter_code
 from .grader_transport import configured_sandbox
+from .preview_queue import PreviewQueue
 from .sandbox import DEFAULT_RUN_MEMORY
 from .variants import (InvalidQuestion, duration_seconds, public_cases, questions_for, validate_exam,
                        validate_question, validate_question_metadata)
@@ -26,6 +27,7 @@ class ExamManager:
         # Leave at least 16 of the Compose worker's 64 threads for exam and autosave requests.
         previews = int(os.getenv("EXAMIDE_PREVIEW_SLOTS", "48"))
         self.preview_slots = threading.BoundedSemaphore(max(1, min(previews, 48)))
+        self.preview_queue = PreviewQueue(self.preview_slots)
         self.students = {}
         self.exam_state = "idle"
         self.exam_data = {}
@@ -119,6 +121,8 @@ class ExamManager:
             last = current.get("timestamp")
             recent = last and (now - datetime.fromisoformat(last)).total_seconds() < 10
             if not recent or current["ip"] != ip:
+                if current["ip"] != ip and self.exam_state in {"running", "paused"}:
+                    tm.record_event(self.exam_id, student_id, None, "ip_change")
                 tm.update_student_last_seen(self.exam_id, student_id, now.isoformat(), ip)
                 current.update(timestamp=now.isoformat(), ip=ip)
             if self.exam_state in {"running", "paused"} and current.get("participant_in") != self.exam_id:

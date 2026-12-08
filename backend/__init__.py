@@ -1,14 +1,19 @@
 import os
 import secrets
+from datetime import timedelta
 
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .execution_pool import pool_manager
 from .routes.admin_routes import admin_bp
-from .routes.auth_routes import auth_bp
+from .routes.auth_routes import admin_session_valid, auth_bp, student_session_valid
 from .routes.client_routes import client_bp
 
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; worker-src 'self' blob:; "
+                           "style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; "
+                           "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'")
+PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), fullscreen=(self)"
 
 def create_app(*, start_workers=True):
     app = Flask(__name__, static_folder="../frontend_client",
@@ -29,6 +34,8 @@ def create_app(*, start_workers=True):
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=https_only,
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=25),
+        SESSION_REFRESH_EACH_REQUEST=False,
     )
     app.register_blueprint(client_bp, url_prefix="/api/client")
     app.register_blueprint(admin_bp, url_prefix="/api/admin")
@@ -43,10 +50,15 @@ def create_app(*, start_workers=True):
         if request.endpoint != "static":
             response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        response.headers["Permissions-Policy"] = PERMISSIONS_POLICY
+        response.headers["X-Frame-Options"] = "DENY"
         return response
 
     @app.before_request
     def require_login():
+        if session.get("is_admin") and not admin_session_valid():
+            session.clear()
         if request.endpoint in {"static", "health"} or request.blueprint in {"auth", "admin_bp"}:
             return
         if session.get("is_admin") or "user" in session:
@@ -64,7 +76,8 @@ def create_app(*, start_workers=True):
         if session.get("is_admin"):
             return redirect(url_for("admin_bp.admin_dashboard"))
         with pool_manager.lock:
-            if session.get("exam_id") != pool_manager.exam_id or session["user"]["no"] not in pool_manager.students:
+            student = session["user"]["no"]
+            if student not in pool_manager.students or not student_session_valid(pool_manager.exam_id, student):
                 session.clear()
                 return redirect(url_for("auth.login"))
         return render_template("index.html", user=session["user"])

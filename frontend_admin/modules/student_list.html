@@ -1,12 +1,12 @@
         <!-- Student Table (Accordion) -->
         <div class="accordion-panel" id="tableAccordion">
-            <div class="accordion-header" onclick="toggleAccordion('tableAccordion')">
+            <div class="accordion-header" data-click="toggleAccordion" data-value="tableAccordion">
                 <div class="accordion-title">
                     <i class="bi bi-table"></i>
                     Öğrenci Listesi
                 </div>
                 <div style="display:flex; align-items:center; gap:15px;">
-                    <div class="refresh-hint" style="margin:0; border:none; background:transparent;" onclick="event.stopPropagation()">
+                    <div class="refresh-hint" style="margin:0; border:none; background:transparent;" data-stop>
                         <i class="bi bi-arrow-clockwise"></i>
                         Her 5 saniyede güncellenir
                     </div>

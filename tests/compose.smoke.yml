@@ -11,6 +11,6 @@ services:
       EXAMIDE_GRADER_TOKEN: smoke-only-examide-grader-token-123456789
   nginx:
     ports: !override
-      - "127.0.0.1:5083:80"
+      - "127.0.0.1:${EXAMIDE_SMOKE_PORT:-5083}:80"
     volumes: !override
       - ./tests/nginx-http.conf:/etc/nginx/listen.conf:ro

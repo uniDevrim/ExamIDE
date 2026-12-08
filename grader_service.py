@@ -16,6 +16,10 @@ def create_runner(sandbox, token):
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = BODY_LIMIT
 
+    def authorized():
+        authorization = request.headers.get("Authorization", "")
+        return secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode())
+
     @app.get("/healthz")
     def health():
         try:
@@ -25,10 +29,15 @@ def create_runner(sandbox, token):
             return "", 503
         return "", 204
 
+    @app.get("/metrics")
+    def metrics():
+        if not authorized():
+            return jsonify(error="Unauthorized"), 401
+        return jsonify(sandbox.metrics())
+
     @app.post("/execute")
     def execute():
-        authorization = request.headers.get("Authorization", "")
-        if not secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
+        if not authorized():
             return jsonify(error="Unauthorized"), 401
         try:
             language, source, inputs, options = decode_request(request.get_json(silent=True))
@@ -51,6 +60,14 @@ def create_runner(sandbox, token):
 def app():
     sandbox = Sandbox()
     runner = create_runner(sandbox, os.getenv("EXAMIDE_GRADER_TOKEN", ""))
+    runner.extensions["examide_sandbox"] = sandbox
     sandbox.start()
     atexit.register(sandbox.close)
     return runner
+
+
+def worker_exit(_server, worker):
+    # Shut the pool down before Python joins the refill executor's worker threads at exit.
+    sandbox = getattr(worker.wsgi, "extensions", {}).get("examide_sandbox")
+    if sandbox is not None:
+        sandbox.close()

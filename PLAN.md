@@ -5,7 +5,7 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 ## 1. Isolated execution and grading
 
 - Give every run a single-use container. Keep a bounded warm pool and expose a cold-start mode for comparison. Bound execution concurrency, queue wait, wall time and combined output.
-- Use network-disabled, non-root containers with no Linux capabilities, no new privileges, a read-only root, bounded scratch space, PID and CPU limits, a configurable 64–512 MiB runtime profile and a 512 MiB compiler profile. Keep the Docker socket on a separate network and remove privileged mode from its proxy.
+- Use network-disabled, non-root containers with no Linux capabilities, no new privileges, a read-only root, bounded scratch space, PID and CPU limits, a configurable 64–512 MiB runtime profile and a 512 MiB compiler profile. Keep the Docker socket on a separate network behind the policy proxy and scope its operations to the pinned sandbox image and Compose project.
 - Preserve Python, C++ and C# and exercise both function and standard-input questions. Compile separately from execution, and transfer only the build artifacts. Feed cases as input while retaining expected values on the Flask side. Distinguish infrastructure failures from student results and compare structured outputs recursively with the proposal's numeric tolerance.
 - Validate the result format and separate it from diagnostic output. The generated function wrapper shares a process with student code, so a descriptor or nonce available inside that process cannot authenticate its behavior. The host must own verdicts, scoring and hidden test expectations. Do not put hidden test results in student responses.
 - Verify container configuration, cleanup, repeated runs, timeouts and mixed public/hidden test grading. Record any Linux-only verification that still needs to run.
@@ -38,10 +38,20 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 
 ## Verification
 
+### Docker policy, sessions, performance and recovery
+
+- Forty-nine backend tests passed. New coverage includes the policy allowlist and image pin, administrator and student session revocation, administrator login backoff, review events, CSP, authenticated metrics, concurrent pool refill and shutdown, cold-mode behavior and the preview overflow queue.
+- On Docker Desktop, the live policy audit rejected 23 altered create profiles, including privileged and bind-mount requests. It verified four actual resource profiles, streamed input/output and container cleanup. A graceful grader stop drained all eight warm containers. Full synthetic exams in Python, C++ and C# passed through Nginx with research export. Chromium passed the browser smoke with strict CSP, queue status, custom input, reconnect, consent, final draft flush and playback.
+- Three fresh C# compile-stage runs per compiler on Docker Desktop gave a 5.38 s median for MSBuild and a 1.44 s median for direct Roslyn. Both used the same small synthetic console program and the policy-controlled compiler profile. This is a local comparison of compile stages.
+- The 90-student Python final grading run on Docker Desktop used three questions per student with ten hidden and two public cases each. All 90 results were correct. From exam close to complete results took 66.9 s, including the save grace. The grading workers took 60.9 s from first start to final completion. The runtime pool supplied 226 of 270 containers. On the same three-question fixture for one student, serial single-case grading took 19.17 s and batched grading took 1.53 s, excluding the save grace. The full serial comparison remains open.
+- In one four-client Python warm-batch round all four previews succeeded and all four runtime containers came from the ready pool. A reduced factorial smoke ran one Python client for one round per strategy, recorded per-container CPU and memory, and observed two fresh containers with zero pool hits in cold mode. The factorial script defaults to all 36 cells on an isolated stack.
+- In one SIGKILL trial per SQLite mode, two out of two sessions and acknowledged drafts recovered in both NORMAL and FULL. From kill initiation to HTTP health, recovery was 3.14 s and 3.08 s respectively on Docker Desktop.
+- Pending lab runs include gVisor, the 36-cell performance study, the 30-trial-per-mode SIGKILL study, VM power-cut tests and the full adversarial student suite per language. Instructor time controls and automatic restart pause, edit-level review and similarity, reference-solution variants, question pools, regrade and retention remain open. The local `report.md` copy was empty.
+
+### Final-draft implementation
+
 - This implementation passed 37 backend tests, JavaScript syntax checks, and Compose configuration validation. The new tests cover a final draft arriving during the save grace period after restart, stale-save ordering, migration of exam-scoped drafts, atomic grading claims, batch fallback, Python driver error isolation, verified backup rotation, public-test selection, and grade CSV access.
 - Headless Chromium passed the browser smoke test against Flask with a stub grader and external browser requests blocked. It verified deadline flush through the recorded result, reconnect messaging, custom input, rules and consent, retry, reload, submission and playback.
-- Pending lab runs include live Docker verification of the updated runner, gVisor, 90-student final grading, 60–90-client throughput, C# compilation timings, automated kill/restart and VM power-cut experiments. The Docker Desktop Linux engine was unavailable for this implementation run.
-- The policy proxy and adversarial sandbox suite, session hardening, pool metrics, reference solutions and question pools, edit-level review and similarity, instructor regrade and time controls, retention tooling and the full lab deployment guide remain open. The source `report.md` was absent from this checkout.
 
 ### Earlier verification
 
@@ -54,4 +64,4 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 - A process-stop smoke test recovered six out of six acknowledged drafts in each of SQLite FULL and NORMAL mode. This check used synthetic data and one stop per mode.
 - One ten-client Python warm-batch smoke round returned zero errors. Its median was 1.33 s and its P95 was 2.03 s on Docker Desktop. It is outside the proposed 60-client native Linux performance experiment.
 - The 40-scenario synthetic review check produced validation precision 0.89, recall 0.80 and F1 0.84. Real pilot results require institutional approval and participation.
-- The full native Linux speed and sandbox assessments, VM power-cut experiments, institutional approvals and real-student pilot remain open.
+- The full native Linux speed and sandbox assessments, VM power-cut experiments, institutional approvals, full lab deployment guide and real-student pilot remain open.

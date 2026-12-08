@@ -3,10 +3,12 @@ from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, request, session
 
+from .. import login_store
 from .. import timemachine as tm
 from ..execution_pool import pool_manager as exam
-from ..sandbox import DEFAULT_RUN_MEMORY, LANGUAGES, SandboxUnavailable
+from ..sandbox import DEFAULT_RUN_MEMORY, LANGUAGES
 from ..variants import InvalidQuestion, public_cases, question_key, valid_id
+from .auth_routes import session_hash, student_session_valid
 
 client_bp = Blueprint("client_bp", __name__)
 CODE_LIMIT = 64 * 1024
@@ -44,6 +46,59 @@ def execution_busy():
     return response, status
 
 
+def preview_response(result):
+    payload, status = result
+    response = jsonify(payload)
+    if status in (202, 503):
+        response.headers["Retry-After"] = "2" if status == 503 else "1"
+    return response, status
+
+
+def submit_preview(operation):
+    if not exam.preview_queue.has_pending() and exam.preview_slots.acquire(blocking=False):
+        try:
+            return preview_response(operation())
+        finally:
+            exam.preview_slots.release()
+    if request.headers.get("Prefer") == "respond-async":
+        deferred = exam.preview_queue.submit(session_hash(), operation)
+        if deferred:
+            ticket, position = deferred
+            return preview_response(({
+                "status": "queued", "queue_position": position, "ticket": ticket,
+            }, 202))
+    return execution_busy()
+
+
+def preview_operation(student, execute):
+    # Flask request globals are unavailable to the queue worker.
+    exam_id, owner = exam.exam_id, session_hash()
+
+    def operation():
+        try:
+            with exam.lock:
+                exam.refresh_state()
+                if student and (exam_id != exam.exam_id or exam.exam_state != "running"
+                                or not login_store.login_valid(owner, exam_id, student)
+                                or tm.grade_result(exam_id, student) is not None):
+                    return {"error": "Sınav etkin değil veya cevaplarınız teslim edildi.", "code": "editing_closed"}, 403
+                if not student and not login_store.login_valid(owner, "", "admin"):
+                    return {"error": "Oturum artık geçerli değil.", "code": "session_expired"}, 401
+            return execute(), 200
+        except Exception:
+            return {"error": "Çalıştırma hizmetine ulaşılamıyor.", "code": "execution_unavailable"}, 503
+
+    return operation
+
+
+@client_bp.get("/preview/<ticket>")
+def poll_preview(ticket):
+    result = exam.preview_queue.poll(session_hash(), ticket)
+    if result is None:
+        return client_error("preview_not_found", "Çalıştırma isteği bulunamadı.", 404)
+    return preview_response(result)
+
+
 def student_id():
     return session.get("user", {}).get("no")
 
@@ -53,7 +108,7 @@ def check_student():
     if not session.get("is_admin"):
         student = student_id()
         with exam.lock:
-            known = student in exam.students and session.get("exam_id") == exam.exam_id
+            known = student in exam.students and student_session_valid(exam.exam_id, student)
         if not known:
             session.clear()
             return login_required()
@@ -82,7 +137,7 @@ def answer_map(items, questions):
 def permit_edit(student, data):
     exam.refresh_state()
     return (exam.exam_state == "running" and data.get("exam_id", exam.exam_id) == exam.exam_id
-            and (not student or session.get("exam_id") == exam.exam_id)
+            and (not student or student_session_valid(exam.exam_id, student))
             and (not student or tm.grade_result(exam.exam_id, student) is None))
 
 
@@ -92,7 +147,7 @@ def exam_status():
     student = student_id()
     if student:
         with exam.lock:
-            if session.get("exam_id") != exam.exam_id:
+            if not student_session_valid(exam.exam_id, student):
                 return exam_changed()
             exam.touch_student(student, request.remote_addr)
             if request.args.get("exam_id") == exam.exam_id:
@@ -123,17 +178,11 @@ def run_code():
             return client_error("invalid_execution", "Çalıştırma isteği geçersiz.", 400)
         if student and question is not None and data.get("already_saved") is not True:
             tm.save_snapshots(exam.exam_id, student, {"q" + question: code}, language, "run")
-    if not exam.preview_slots.acquire(blocking=False):
-        return execution_busy()
-    try:
-        return jsonify(exam.sandbox.run_code(
+        operation = preview_operation(student, lambda: exam.sandbox.run_code(
             code, language, stdin, timeout=profile.get("run-time-limit", 10),
             memory_mib=profile.get("memory-limit", DEFAULT_RUN_MEMORY),
         ))
-    except Exception:
-        return client_error("execution_unavailable", "Çalıştırma hizmetine ulaşılamıyor.", 503)
-    finally:
-        exam.preview_slots.release()
+    return submit_preview(operation)
 
 
 @client_bp.post("/test")
@@ -159,18 +208,16 @@ def test_code():
                               update_latest=data.get("already_saved") is not True)
         question = questions[key]
         cases = question.get("test-cases", [])
-    if not exam.preview_slots.acquire(blocking=False):
-        return execution_busy()
-    try:
-        results = exam.sandbox.grade(answers["q" + key], language, question, public_cases(cases))
-    except SandboxUnavailable:
-        return client_error("execution_unavailable", "Değerlendirme hizmetine ulaşılamıyor.", 503)
-    finally:
-        exam.preview_slots.release()
-    return jsonify(
-        results=results, passed_count=sum(result["passed"] for result in results),
-        visible_count=len(results), hidden_count=len(cases) - len(results), total_count=len(cases),
-    )
+
+        def execute():
+            results = exam.sandbox.grade(answers["q" + key], language, question, public_cases(cases))
+            return {
+                "results": results, "passed_count": sum(result["passed"] for result in results),
+                "visible_count": len(results), "hidden_count": len(cases) - len(results), "total_count": len(cases),
+            }
+
+        operation = preview_operation(student, execute)
+    return submit_preview(operation)
 
 
 @client_bp.post("/save_code")
@@ -184,7 +231,7 @@ def save_code():
         cutoff = exam.exam_paused_at or (exam.exam_ended_at if exam.pending_close else None)
         now = datetime.now(timezone.utc).timestamp()
         if not running and (not cutoff or data.get("exam_id") != exam.exam_id
-                            or session.get("exam_id") != exam.exam_id
+                            or not student_session_valid(exam.exam_id, student)
                             or now >= cutoff.timestamp() + exam.save_grace
                             or tm.grade_result(exam.exam_id, student) is not None):
             return editing_closed()
@@ -211,7 +258,7 @@ def save_code():
 @client_bp.get("/my_codes")
 def my_codes():
     with exam.lock:
-        if student_id() and session.get("exam_id") != exam.exam_id:
+        if student_id() and not student_session_valid(exam.exam_id, student_id()):
             return exam_changed()
         if request.args.get("exam_id", exam.exam_id) != exam.exam_id:
             return exam_changed(409)
@@ -226,7 +273,7 @@ def submit():
     data = request.get_json()
     with exam.lock:
         exam.refresh_state()
-        if session.get("exam_id") != exam.exam_id:
+        if not student_session_valid(exam.exam_id, student):
             return exam_changed()
         exam_id = data.get("exam_id", exam.exam_id)
         if not valid_id(exam_id):
@@ -282,7 +329,7 @@ def research_consent():
     student = student_id()
     data = request.get_json()
     with exam.lock:
-        if (not student or session.get("exam_id") != exam.exam_id
+        if (not student_session_valid(exam.exam_id, student)
                 or not exam.get_exam_status(student, details=False)["research_opt_in"]
                 or data.get("exam_id") != exam.exam_id or type(data.get("consent")) is not bool):
             return client_error("consent_unavailable", "Araştırma tercih formu geçersiz veya kullanılamıyor.", 400)

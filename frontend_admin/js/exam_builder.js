@@ -7,13 +7,13 @@ function addQuestionCard() {
     const container = document.getElementById("questionsContainer");
     const cardHtml = `
         <div class="accordion-panel open question-card" id="questionCard_${qId}" style="margin-bottom: 20px; border-left: 4px solid var(--accent-primary); box-shadow: var(--shadow-sm); transition: all 0.3s;">
-            <div class="accordion-header" style="justify-content: space-between; border-bottom: 1px solid var(--border-color); cursor: pointer;" onclick="toggleAccordion('questionCard_${qId}')">
+            <div class="accordion-header" style="justify-content: space-between; border-bottom: 1px solid var(--border-color); cursor: pointer;" data-click="toggleAccordion" data-value="questionCard_${qId}">
                 <div class="accordion-title">
                     <i class="bi bi-file-code"></i> Soru ${qId}
                 </div>
                 <div style="display:flex; align-items:center; gap: 15px;">
                     <i class="bi bi-chevron-down toggle-icon" style="transition: transform 0.3s; color: var(--text-muted);"></i>
-                    <button class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); removeQuestionCard(${qId})" style="border:none;">
+                    <button class="btn btn-sm btn-outline-danger" data-click="removeQuestionCard" data-value="${qId}" style="border:none;">
                         <i class="bi bi-trash"></i> Sil
                     </button>
                 </div>
@@ -50,7 +50,7 @@ function addQuestionCard() {
                                 <label style="color: var(--text-primary); font-size: 0.85rem; font-weight:600; margin: 0;">
                                     <i class="bi bi-sliders"></i> Fonksiyon Parametreleri
                                 </label>
-                                <button type="button" class="btn btn-sm btn-outline-primary" onclick="addParameter(${qId})" style="font-size:0.75rem; padding: 3px 10px;">
+                                <button type="button" class="btn btn-sm btn-outline-primary" data-click="addParameter" data-value="${qId}" style="font-size:0.75rem; padding: 3px 10px;">
                                     <i class="bi bi-plus-circle"></i> Parametre Ekle
                                 </button>
                             </div>
@@ -85,7 +85,7 @@ function addQuestionCard() {
                 <div id="testCasesContainer_${qId}">
                     <!-- Test cases go here -->
                 </div>
-                <button class="btn btn-sm btn-outline-primary mt-2" onclick="addTestCase(${qId})" style="border-style: dashed;">
+                <button class="btn btn-sm btn-outline-primary mt-2" data-click="addTestCase" data-value="${qId}" style="border-style: dashed;">
                     <i class="bi bi-plus"></i> Yeni Test Case Ekle
                 </button>
             </div>
@@ -126,7 +126,7 @@ function addParameter(qId, name = '', type = 'int') {
             </div>
         </div>
         <div class="col-md-1 d-flex justify-content-end">
-            <button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('.param-row').remove()" title="Parametre Sil" style="height: 45px; width: 45px; border-radius: 8px;">
+            <button type="button" class="btn btn-sm btn-outline-danger" data-click="removeParameter" title="Parametre Sil" style="height: 45px; width: 45px; border-radius: 8px;">
                 <i class="bi bi-trash"></i>
             </button>
         </div>
@@ -161,7 +161,7 @@ function addTestCase(qId) {
             </div>
         </div>
         <div class="col-md-2 d-flex justify-content-end">
-            <button class="btn btn-sm btn-outline-danger" onclick="this.parentElement.parentElement.remove()" title="Test Case Sil" style="height: 55px; width: 55px; border-radius: 8px;">
+            <button class="btn btn-sm btn-outline-danger" data-click="removeTestCase" title="Test Case Sil" style="height: 55px; width: 55px; border-radius: 8px;">
                 <i class="bi bi-trash"></i>
             </button>
         </div>

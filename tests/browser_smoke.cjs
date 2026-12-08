@@ -44,6 +44,16 @@ async function waitForRequest(signal, label) {
     }
 }
 
+async function waitForPage(page, condition, argument) {
+    // Playwright's waitForFunction compiles a string in the page, which strict CSP blocks.
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+        if (await page.evaluate(condition, argument)) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('Browser condition timed out: ' + condition);
+}
+
 async function main() {
     assert(process.env.EXAMIDE_ADMIN_TOKEN, 'Set EXAMIDE_ADMIN_TOKEN for the disposable stack');
     const browser = await chromium.launch();
@@ -59,6 +69,12 @@ async function main() {
         });
         const page = await context.newPage();
         page.on('pageerror', error => errors.push(error.message));
+        await page.addInitScript(() => {
+            window.cspViolations = [];
+            document.addEventListener('securitypolicyviolation', event => {
+                window.cspViolations.push([event.violatedDirective, event.blockedURI]);
+            });
+        });
         return page;
     }
 
@@ -72,7 +88,7 @@ async function main() {
         await operator.goto(base + '/admin/login');
         await operator.locator('[name="access_code"]').fill(process.env.EXAMIDE_ADMIN_TOKEN);
         await operator.locator('form button[type="submit"]').click();
-        await operator.waitForFunction(() => typeof restoreExamState === 'function');
+        await waitForPage(operator, () => typeof restoreExamState === 'function');
         const start = async definition => {
             await operator.locator('#rosterFile').setInputFiles({
                 name: 'roster.csv', mimeType: 'text/csv',
@@ -97,7 +113,7 @@ async function main() {
                 operator.locator('#btnStart').click(),
             ]);
             assert.equal(started.status(), 200, await started.text());
-            await operator.waitForFunction(id => globalExamId === id && examState === 'running', definition.exam_id);
+            await waitForPage(operator, id => globalExamId === id && examState === 'running', definition.exam_id);
             return codes;
         };
         const codes = await start(exam);
@@ -113,7 +129,7 @@ async function main() {
             assert.equal(await student.locator('#researchConsent').isChecked(), false);
         }
         await student.locator('#acknowledgeExamRules').click();
-        await student.waitForFunction(() => window.monaco && canEdit() && monacoEditor);
+        await waitForPage(student, () => window.monaco && canEdit() && monacoEditor);
         const edit = (page, code) => page.evaluate(value => {
             monacoEditor.executeEdits('smoke', [{ range: monacoEditor.getModel().getFullModelRange(), text: value }]);
         }, code);
@@ -145,7 +161,7 @@ async function main() {
             await waitForBackend();
         }
         await student.reload();
-        await student.waitForFunction(code => typeof canEdit === 'function' && canEdit()
+        await waitForPage(student, code => typeof canEdit === 'function' && canEdit()
             && monacoEditor?.getValue() === code, firstCode);
         console.log(override ? 'Draft restored after backend restart.' : 'Draft restored after reload.');
 
@@ -163,19 +179,32 @@ async function main() {
         } finally {
             releasePreview.resolve();
         }
-        await student.waitForFunction(() => pendingPreview === null);
+        await waitForPage(student, () => pendingPreview === null);
         assert(!(await student.locator('#outputBody').innerText()).includes('Stale preview response'));
         assert.deepEqual(await student.locator('#questionBody .example-content code').allTextContents(),
             ['null', 'null', '', '']);
         await student.unroute('**/api/client/test');
         await student.locator('#tab-0').click();
         await student.locator('#btnRunCode').click();
-        await student.waitForFunction(() => document.getElementById('outputBody').innerText.includes('hello'));
+        await waitForPage(student, () => document.getElementById('outputBody').innerText.includes('hello'));
+        const ticket = 'synthetic-browser-queue';
+        let queuedResult;
+        await student.route('**/api/client/test', async route => {
+            assert.equal(route.request().headers().prefer, 'respond-async');
+            queuedResult = await (await route.fetch()).json();
+            await route.fulfill({ status: 202, json: { ticket, status: 'queued', queue_position: 2 } });
+        });
+        await student.route('**/api/client/preview/' + ticket, route => route.fulfill({ json: queuedResult }));
+        await student.locator('#btnRunCode').click();
+        await student.locator('#outputBody').getByText('Sırada: 2').waitFor();
+        await waitForPage(student, () => document.getElementById('outputBody').innerText.includes('hello'));
+        await student.unroute('**/api/client/test');
+        await student.unroute('**/api/client/preview/' + ticket);
 
         await student.locator('#btnCustomInput').click();
         await student.locator('#customStdin').fill('custom input\n');
         await student.locator('#customInputDialog button[value=run]').click();
-        await student.waitForFunction(() => document.getElementById('outputBody').innerText.includes('custom input'));
+        await waitForPage(student, () => document.getElementById('outputBody').innerText.includes('custom input'));
         const heartbeat = '**/api/client/exam/heartbeat?*';
         await student.route(heartbeat, route => route.abort());
         await student.evaluate(() => doPoll());
@@ -231,20 +260,20 @@ async function main() {
         try {
             await waitForRequest(playbackStarted, 'Playback');
             await secondRow.locator('button').click();
-            await operator.waitForFunction(code => document.getElementById('playbackCode').value === code, secondCode);
+            await waitForPage(operator, code => document.getElementById('playbackCode').value === code, secondCode);
         } finally {
             releasePlayback.resolve();
         }
-        await operator.waitForFunction(name => document.getElementById('playbackStatus').textContent.includes(name), secondName);
+        await waitForPage(operator, name => document.getElementById('playbackStatus').textContent.includes(name), secondName);
         await operator.waitForTimeout(100);
         assert.equal(await operator.locator('#playbackCode').inputValue(), secondCode);
         await operator.locator('#btnModeHistory').click();
-        await operator.waitForFunction(code => document.getElementById('playbackCode').value === code
+        await waitForPage(operator, code => document.getElementById('playbackCode').value === code
             && document.getElementById('playbackStatus').textContent.includes('Geçmiş'), secondCode);
 
         await operator.evaluate(() => endExam());
-        await operator.waitForFunction(() => examState === 'ended');
-        await operator.waitForFunction(() => !examClosing);
+        await waitForPage(operator, () => examState === 'ended');
+        await waitForPage(operator, () => !examClosing);
         const nextId = examId + '_next';
         const nextCodes = await start({ ...exam, exam_id: nextId, name: 'Second sitting', time: '0:24' });
         assert(await operator.locator('#playbackAccordion').isHidden());
@@ -253,9 +282,9 @@ async function main() {
         await student.locator('[name="access_code"]').fill(nextCodes[firstId]);
         await student.locator('form').evaluate(form => form.submit());
         await student.locator('#acknowledgeExamRules').click();
-        await student.waitForFunction(() => window.monaco && canEdit() && monacoEditor);
+        await waitForPage(student, () => window.monaco && canEdit() && monacoEditor);
         await student.evaluate(() => clearInterval(_autosaveInterval));
-        await student.waitForFunction(() => examTimeSeconds <= 4);
+        await waitForPage(student, () => examTimeSeconds <= 4);
         const finalCode = 'print(input())  # final unflushed edit';
         const finalSave = student.waitForResponse(response =>
             response.url().endsWith('/api/client/save_code') && response.ok());
@@ -264,7 +293,7 @@ async function main() {
         await finalSave;
         const finalDraft = await student.request.get(base + '/api/client/my_codes?exam_id=' + nextId);
         assert.equal((await finalDraft.json()).q1.code, finalCode);
-        await operator.waitForFunction(() => !examClosing && examState === 'ended');
+        await waitForPage(operator, () => !examClosing && examState === 'ended');
         const gradingDeadline = Date.now() + 15000;
         let finalResult;
         while (!finalResult && Date.now() < gradingDeadline) {
@@ -274,9 +303,11 @@ async function main() {
             if (!finalResult) await new Promise(resolve => setTimeout(resolve, 500));
         }
         assert.equal(finalResult?.questions.find(question => question.question_id === 'q1').code, finalCode);
+        assert.deepEqual(await operator.evaluate(() => window.cspViolations), []);
+        assert.deepEqual(await student.evaluate(() => window.cspViolations), []);
         assert.deepEqual(external, []);
         assert.deepEqual(errors, []);
-        console.log('Browser regressions passed: rules and consent, custom input, reconnect, autosave retry, deadline flush, stale preview, submission lock and playback.');
+        console.log('Browser regressions passed: strict CSP, queue status, consent, custom input, reconnect, autosave, deadline flush, submission and playback.');
     } finally {
         await operator.evaluate(() => fetch('/api/admin/end_exam', { method: 'POST' })).catch(() => {});
         await browser.close();

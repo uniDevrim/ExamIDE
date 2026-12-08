@@ -134,6 +134,20 @@ def init_db():
                     claim_token TEXT,
                     PRIMARY KEY (exam_id, student_no)
                 );
+                CREATE TABLE IF NOT EXISTS login_sessions (
+                    token_hash TEXT PRIMARY KEY, exam_id TEXT NOT NULL, actor TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_student_login
+                    ON login_sessions (exam_id, actor) WHERE exam_id != '';
+                CREATE TABLE IF NOT EXISTS admin_login_failures (
+                    ip TEXT PRIMARY KEY, failures INTEGER NOT NULL,
+                    updated_at REAL NOT NULL, retry_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS admin_audit (
+                    id INTEGER PRIMARY KEY, exam_id TEXT NOT NULL, timestamp TEXT NOT NULL,
+                    action TEXT NOT NULL, actor TEXT NOT NULL, target TEXT
+                );
             """)
             conn.execute("BEGIN IMMEDIATE")
             if "pending_close" not in _columns(conn, "exam_session"):
@@ -563,6 +577,15 @@ def grading_report(exam_id):
     } for row in rows]
 
 
+def grading_backlog():
+    with closing(_get_conn()) as conn:
+        row = conn.execute("""
+            SELECT COUNT(*) AS pending, COUNT(claimed_at) AS claimed
+            FROM grade_jobs WHERE result IS NULL
+        """).fetchone()
+    return dict(row)
+
+
 def load_student_codes(student_no: str, exam_id=None) -> dict:
     """
     Bir öğrencinin tüm sorulardaki son kodlarını döner.
@@ -680,6 +703,8 @@ def clear_history():
         conn.execute("DELETE FROM code_snapshots")
         conn.execute("DELETE FROM students")
         conn.execute("DELETE FROM exams")
+        conn.execute("DELETE FROM login_sessions WHERE exam_id != ''")
+        conn.execute("DELETE FROM admin_audit")
     history_base = os.path.join(os.path.dirname(DB_PATH), "history")
     if os.path.exists(history_base):
         shutil.rmtree(history_base)

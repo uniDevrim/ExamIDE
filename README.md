@@ -19,13 +19,12 @@ EXAMIDE_EXECUTION_STRATEGY=warm-batch
 ```
 
 ```bash
-docker compose pull docker-proxy
 docker compose build
 docker compose up -d --no-build --pull never --wait
 docker compose ps
 ```
 
-Öğretim elemanı `/admin/login` sayfasına yönetici kodunu girer. Her oturumdan önce panelde bir UTF-8 CSV yükleyin. Sütunlar `student_no,first_name,last_name` olmalıdır. İndirilen erişim kodlarını öğrencilere ayrı ayrı iletin. Liste tekrar yüklenirse başlamamış oturumun kodları yenilenir. Sınav başladıktan sonra öğrenciler `/login` adresine öğrenci numarası ve erişim koduyla girer. Bağlantı kesilirse aynı kodla tekrar girebilirler.
+Öğretim elemanı `/admin/login` sayfasına yönetici kodunu girer. Her oturumdan önce panelde bir UTF-8 CSV yükleyin. Sütunlar `student_no,first_name,last_name` olmalıdır. İndirilen erişim kodlarını öğrencilere ayrı ayrı iletin. Liste tekrar yüklenirse başlamamış oturumun kodları yenilenir. Sınav başladıktan sonra öğrenciler `/login` adresine öğrenci numarası ve erişim koduyla girer. Bağlantı kesilirse aynı kodla tekrar girebilirler. Yeni giriş öğrencinin önceki oturumunu kapatır. Yöneticiler 12 saat sonra yeniden giriş yapar. Yönetici API'si oturum iptalini ve sınav işlem günlüğünü destekler.
 
 Sınav verisi `grader_data` adlı yerel Docker biriminde tutulur. Yükseltme öncesinde aktif oturumu kapatın ve birimi yedekleyin. Önceki kurulum veriyi root olarak yazdıysa, mevcut birimin `/app/grader` içeriğinin arka uç UID/GID 10001 tarafından yazılabilir olması gerekir.
 
@@ -65,11 +64,15 @@ Soru sırası ve soru değişkenleri oturum, öğrenci ve sunucu tohumuna bağl�
 
 ## Yürütme ve kurtarma
 
-Derleme 512 MiB bellek sınırı kullanır. Yürütme için her soruda 64–512 MiB arasında tam sayı bir `memory-limit` tanımlanabilir. Varsayılan 128 MiB'dir. Hazır yürütme havuzu varsayılan bellek profilini kullanır. Tek kullanımlık Linux konteynerlerinde ağ kapalıdır. Kök dosya sistemi salt okunurdur ve çalışma alanı sınırlıdır. Standart çıktı ve hata akışı toplam 1 MiB ile sınırlıdır. `EXAMIDE_EXECUTION_SLOTS` eşzamanlı işleri, `EXAMIDE_POOL_SIZE` hazır konteyner sayısını ayarlar. Bunlar varsayılan olarak 4 ve her aşama için 3'tür. Eşzamanlı final değerlendirmesi için `EXAMIDE_GRADING_WORKERS`, yürütme yuvası sayısı kadar işçiyle sınırlıdır.
+Derleme 512 MiB bellek sınırı kullanır. Yürütme için her soruda 64–512 MiB arasında tam sayı bir `memory-limit` tanımlanabilir. Varsayılan 128 MiB'dir. Hazır yürütme havuzu varsayılan bellek profilini kullanır. Tek kullanımlık Linux konteynerlerinde ağ kapalıdır. Kök dosya sistemi salt okunurdur ve çalışma alanı sınırlıdır. Standart çıktı ve hata akışı toplam 1 MiB ile sınırlıdır. `EXAMIDE_EXECUTION_SLOTS` varsayılan olarak 4 yürütme yuvası açar. Her aşama varsayılan olarak bu sayıda hazır konteyner tutar. Genel havuz sayısını `EXAMIDE_POOL_SIZE`, aşama başına sayıyı `EXAMIDE_COMPILE_POOL_SIZE` ve `EXAMIDE_RUN_POOL_SIZE` ile ayarlayın. `EXAMIDE_COMPILE_SLOTS` eşzamanlı derlemeleri ayrıca sınırlayabilir. `EXAMIDE_GRADING_WORKERS` yürütme yuvası sayısı kadar işçiyle sınırlıdır. C# doğrudan .NET 8 Roslyn derleyicisini ve hazır çerçeve başvurularını kullanır.
 
-Arka uç aynı anda 48 önizleme isteğine kadar kabul eder. Kalan 16 iş parçacığı otomatik kayıt ve sınav denetimi gibi istekler için kullanılabilir. Daha düşük bir sınır için `EXAMIDE_PREVIEW_SLOTS` ayarlanabilir. Kuyruk dolduğunda veya bekleme süresi aşıldığında tarayıcı yeniden deneme yanıtı alır.
+Arka uç aynı anda 48 önizleme isteğine kadar kabul eder. Kalan 16 iş parçacığı otomatik kayıt ve sınav denetimi gibi istekler için kullanılabilir. Daha düşük bir sınır için `EXAMIDE_PREVIEW_SLOTS` ayarlanabilir. Bu sınır dolduğunda tarayıcı önizlemeyi sınırlı bir sıraya alır ve sıra konumunu gösterir. Kuyruk dolduğunda tarayıcı bekleyip yeniden dener. Öğretim elemanı panelindeki Ölçümler bağlantısı havuz, kuyruk, derleme, yürütme ve puanlama verilerini gösterir.
 
-Fonksiyon sürücüleri sonuç çerçevesini nonce ve fd 3 üzerinden iletir. Kod ve sürücü aynı süreçte çalıştığından bu kanal, öğrenci kodunun davranışını doğrulamaz. Girdiler standart girdiden sağlanır. `warm-batch` stratejisinde bir sorunun fonksiyon testleri toplu çalışır. Grup sonuç üretemezse final değerlendirmesi testleri ayrı konteynerlerde tekrarlar ve aynı derleme çıktılarını kullanır. Standart girdi ve çıktı soruları her test için ayrı çalışır. Beklenen değerler, karşılaştırma ve puanlama Flask uygulamasında kalır. Docker vekiline yalnızca değerlendirme servisi bağlanır. Vekilin Docker API yetkisi ve Docker Linux'un ortak çekirdeği kurulumun güven modeline dahildir. Rootless Docker ve gVisor ölçümleri laboratuvar çalışmasının bir parçasıdır.
+Fonksiyon sürücüleri sonuç çerçevesini nonce ve fd 3 üzerinden iletir. Kod ve sürücü aynı süreçte çalıştığından bu kanal, öğrenci kodunun davranışını doğrulamaz. Girdiler standart girdiden sağlanır. `warm-batch` stratejisinde bir sorunun fonksiyon testleri toplu çalışır. Grup sonuç üretemezse final değerlendirmesi testleri ayrı konteynerlerde tekrarlar ve aynı derleme çıktılarını kullanır. Standart girdi ve çıktı soruları her test için ayrı çalışır. Beklenen değerler, karşılaştırma ve puanlama Flask uygulamasında kalır.
+
+Docker soketini yalnızca politika vekili bağlar. Vekil, konteyner oluşturma isteklerini onaylı profille karşılaştırır, yerel derleyici imajını SHA-256 kimliğine sabitler ve yaşam döngüsü ile yürütme işlemlerini yalnızca kendi Compose projesinin konteynerlerine iletir. `EXAMIDE_GRADER_IMAGE_ID` ile dağıtımdan önce kaydedilen kimliği zorunlu tutabilirsiniz. İmaj değişiminde vekili yeniden oluşturun. `EXAMIDE_CONTAINER_RUNTIME` varsayılan olarak `runc` kullanır. Linux ana makinesinde gVisor kurulduğunda `runsc` ile ayrı doğrulama yapın. Rootless Docker için `EXAMIDE_DOCKER_SOCKET` değerini daemon kullanıcısının Unix soketine yönlendirin ve cgroup sınırlarını denetleyin. Daemon `userns-remap` kullanıyorsa Unix soketine erişim için yalnızca vekil servisine Compose ek dosyasında `userns_mode: host` verilebilir. Her iki kurulumda canlı politika denetimini çalıştırın.
+
+`/work` ve `/tmp` bellek kotasına dahil tmpfs alanlarıdır. CoreCLR, yazılabilir ve çalıştırılabilir sayfaları ayrı eşlemek için büyük bir seyrek dosya ayırır. Dosya boyutu limiti bu ayırmaya izin verir. Bellek ve tmpfs kotaları gerçek veri yazımlarını sınırlar. [CoreCLR dosya boyutu açıklaması](https://github.com/dotnet/runtime/discussions/81752)
 
 Tarayıcı değişen cevapları 10 saniyede bir ve soru değiştirirken kaydeder. Sınav durduğunda, sona erdiğinde veya sayfa kapanırken son bir kayıt isteği gönderir. Son düzenlemeler geçici olarak tarayıcıda kalır ve tekrar bağlanınca gönderilir. Sınavın durumu, duraklatma zamanı, öğrenci kodu ve puanlama kuyruğu SQLite WAL ile disk üzerinde tutulur. Sunucu son kaydedilen sınavı açılışta yükler. Sınav kapanmadan önceki son düzenlemeler için varsayılan 15 saniyelik kayıt süresi tanınır. `EXAMIDE_SAVE_GRACE_SECONDS` bu süreyi ayarlar. Süre dolunca henüz teslim etmemiş öğrencilerin son kayıtları sıraya alınır. Zamanlayıcı, aktif sınav sırasında sunucu kapalı kaldığında duvar saatiyle ilerler. Duraklatılmış sınavın süresi sabit kalır.
 
@@ -94,12 +97,14 @@ Kurumun araştırma izni ve bilgilendirilmiş gönüllü olur süreci hazır old
 ```bash
 python -m unittest discover -s tests -v
 docker compose -p examide-repair-smoke -f docker-compose.yml -f tests/compose.smoke.yml up --build -d --wait
+docker compose -p examide-repair-smoke -f docker-compose.yml -f tests/compose.smoke.yml exec -T runner python -m tests.audit_sandbox
 python tests/live_smoke.py http://127.0.0.1:5083 --languages python cpp csharp --research
 python tests/benchmark.py performance http://127.0.0.1:5083 python warm-batch --clients 10 --output run.csv
+python tests/grade_benchmark.py http://127.0.0.1:5083 --clients 90
 python -m tests.review_scenarios
 ```
 
-Canlı testlerde sentetik Compose kurulumunu kullanın ve `EXAMIDE_ADMIN_TOKEN=smoke-only-examide-admin-code` değerini test kabuğuna ekleyin. Yük deneyi, komut satırındaki stratejiye karşılık gelen `EXAMIDE_EXECUTION_STRATEGY` ile başlatılmış sunucuda çalıştırılır. 10, 30, 60 ve 90 istemcili her hücrede varsayılan olarak üç ısınma ve 30 ölçüm turu vardır. Sınır açıkken `--rate-limit on` kullanın. Etkisini karşılaştırmak için sentetik kurulumun Compose komutuna `-f tests/compose.unlimited.yml` ekleyin ve testi `--rate-limit off` ile başlatın. Bu ek yapılandırma yerel sentetik ortam içindir.
+Canlı testlerde sentetik Compose kurulumunu kullanın ve `EXAMIDE_ADMIN_TOKEN=smoke-only-examide-admin-code` değerini test kabuğuna ekleyin. Yük deneyi, komut satırındaki stratejiye karşılık gelen `EXAMIDE_EXECUTION_STRATEGY` ile başlatılmış sunucuda çalıştırılır. 10, 30, 60 ve 90 istemcili her hücrede varsayılan olarak üç ısınma ve 30 ölçüm turu vardır. Sınır açıkken `--rate-limit on` kullanın. Etkisini karşılaştırmak için sentetik kurulumun Compose komutuna `-f tests/compose.unlimited.yml` ekleyin ve testi `--rate-limit off` ile başlatın. Bu ek yapılandırma yerel sentetik ortam içindir. `--docker-project` etkin bir sentetik Compose projesinin CPU ve bellek örneklerini CSV'ye ekler. `python tests/factorial.py --output factorial.csv --docker-stats` ayrılmış bir Compose projesinde tüm hücreleri tek CSV'ye yazar.
 
 Playwright ve Chromium kuruluysa tarayıcı regresyon testi `node tests/browser_smoke.cjs http://127.0.0.1:5083` komutuyla çalışır. Ayrı bir dizindeki `playwright-core` paketi için `EXAMIDE_PLAYWRIGHT_PACKAGE` ile paket yolunu belirtin. `EXAMIDE_SMOKE_COMPOSE_OVERRIDE=tests/compose.smoke.yml` ile test arka uç konteynerini yeniden oluşturur ve Nginx üzerinden kayıtlı taslağı doğrular.
 
@@ -108,6 +113,7 @@ Playwright ve Chromium kuruluysa tarayıcı regresyon testi `node tests/browser_
 ```bash
 python tests/benchmark.py checkpoint http://127.0.0.1:5083 --clients 60 --output acknowledged.json
 python tests/benchmark.py recover http://127.0.0.1:5083 --input acknowledged.json
+python tests/fault_injection.py --output fault-injection.csv
 ```
 
 İki komut arasında ayrılmış test sunucusunda planlanan kesintiyi uygulayın. Çıktı dosyası sentetik erişim kodları içerir ve test tamamlandığında silinebilir. `NORMAL` ve `FULL` modları ayrı ölçülür. Anlık görüntü geri yükleme oranı, test isteği gecikmeleri ve hata yanıtları gözlemlenebilir. İnceleme kuralları için sentetik senaryo komutu ayrı kalibrasyon ve doğrulama bölümlerinde kesinlik, duyarlılık ve F1 verir. Faktöriyel deney, güç kesintisi benzetimi, etik izin ve gerçek öğrenci pilotu tamamlandığında sonuçlar [PLAN.md](PLAN.md) ölçütlerine göre raporlanır.

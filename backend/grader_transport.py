@@ -18,6 +18,7 @@ class RemoteSandbox(Sandbox):
         if len(token) < 32:
             raise ValueError("Set EXAMIDE_GRADER_TOKEN to a separate secret of at least 32 characters")
         self.url = url.rstrip("/") + "/execute"
+        self.metrics_url = url.rstrip("/") + "/metrics"
         self.token = token
 
     def start(self):
@@ -25,6 +26,17 @@ class RemoteSandbox(Sandbox):
 
     def close(self):
         pass
+
+    def metrics(self):
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(self.metrics_url, headers={"Authorization": "Bearer " + self.token},
+                                       timeout=(2, 3), allow_redirects=False)
+                response.raise_for_status()
+                return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise SandboxUnavailable("Grader metrics unavailable") from exc
 
     def execute(self, language, source, inputs, *, function=False, timeout=10,
                 memory_mib=DEFAULT_RUN_MEMORY, isolate_on_crash=False):

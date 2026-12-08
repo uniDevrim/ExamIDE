@@ -5,13 +5,27 @@ x-app-build: &app-build
 
 services:
   docker-proxy:
-    image: ghcr.io/tecnativa/docker-socket-proxy:v0.5.0
+    build: *app-build
+    command: ["python", "-m", "docker_policy"]
+    user: "0:0"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${EXAMIDE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
     environment:
-      CONTAINERS: "1"
-      POST: "1"
-      EXEC: "1"
+      EXAMIDE_CONTAINER_RUNTIME: ${EXAMIDE_CONTAINER_RUNTIME:-runc}
+      EXAMIDE_GRADER_IMAGE_REF: ${EXAMIDE_GRADER_IMAGE_REF:-exam-grader-iso}
+      EXAMIDE_GRADER_IMAGE_ID: ${EXAMIDE_GRADER_IMAGE_ID:-}
+      EXAMIDE_POLICY_SCOPE: ${COMPOSE_PROJECT_NAME:-examide}
+    depends_on:
+      grader-base:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     networks: [docker-control]
     restart: unless-stopped
 
@@ -19,25 +33,28 @@ services:
     build:
       context: ./grader
       dockerfile: Dockerfile.exec
-    image: exam-grader-iso
+    image: ${EXAMIDE_GRADER_IMAGE_REF:-exam-grader-iso}
     command: ["/bin/true"]
     network_mode: none
 
   runner:
     build: *app-build
     command: ["gunicorn", "--bind", "0.0.0.0:5050", "--worker-class", "gthread",
-              "--workers", "1", "--threads", "64", "grader_service:app()"]
+              "--workers", "1", "--threads", "64", "--config", "python:grader_service", "grader_service:app()"]
+    stop_grace_period: 35s
     environment:
       DOCKER_HOST: tcp://docker-proxy:2375
+      EXAMIDE_CONTAINER_RUNTIME: ${EXAMIDE_CONTAINER_RUNTIME:-runc}
       EXAMIDE_GRADER_TOKEN: ${EXAMIDE_GRADER_TOKEN:-}
-      EXAMIDE_POOL_SIZE: ${EXAMIDE_POOL_SIZE:-3}
+      EXAMIDE_POOL_SIZE: ${EXAMIDE_POOL_SIZE:-}
+      EXAMIDE_COMPILE_POOL_SIZE: ${EXAMIDE_COMPILE_POOL_SIZE:-}
+      EXAMIDE_RUN_POOL_SIZE: ${EXAMIDE_RUN_POOL_SIZE:-}
+      EXAMIDE_COMPILE_SLOTS: ${EXAMIDE_COMPILE_SLOTS:-}
       EXAMIDE_EXECUTION_SLOTS: ${EXAMIDE_EXECUTION_SLOTS:-4}
       EXAMIDE_EXECUTION_STRATEGY: ${EXAMIDE_EXECUTION_STRATEGY:-warm-batch}
     depends_on:
       docker-proxy:
-        condition: service_started
-      grader-base:
-        condition: service_completed_successfully
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/healthz', timeout=3)"]
       interval: 5s

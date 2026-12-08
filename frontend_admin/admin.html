@@ -26,7 +26,7 @@
                     <div class="live-dot"></div>
                     <span>Canlı Bağlantı Aktif</span>
                 </div>
-                <button class="btn-theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Tema Değiştir">
+                <button class="btn-theme-toggle" id="themeToggle" data-click="toggleTheme" title="Tema Değiştir">
                     <i class="bi bi-moon-fill" id="themeIcon"></i>
                 </button>
             </div>
@@ -85,46 +85,7 @@
 
     <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
 
-    <!-- CSRF Fetch Wrapper -->
-    <script>
-        (function() {
-            const originalFetch = window.fetch;
-            window.fetch = async function(resource, init) {
-                init = init || {};
-                const method = (init.method || 'GET').toUpperCase();
-                if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-                    const cookies = document.cookie.split(';');
-                    let token = '';
-                    for (let c of cookies) {
-                        c = c.trim();
-                        if (c.startsWith('csrf_token=')) {
-                            token = c.substring('csrf_token='.length);
-                            break;
-                        }
-                    }
-                    if (token) {
-                        init.headers = init.headers || {};
-                        if (init.headers instanceof Headers) {
-                            init.headers.set('X-CSRF-Token', token);
-                        } else if (Array.isArray(init.headers)) {
-                            let found = false;
-                            for (let pair of init.headers) {
-                                if (pair[0].toLowerCase() === 'x-csrf-token') {
-                                    pair[1] = token;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) init.headers.push(['X-CSRF-Token', token]);
-                        } else {
-                            init.headers['X-CSRF-Token'] = token;
-                        }
-                    }
-                }
-                return originalFetch(resource, init);
-            };
-        })();
-    </script>
+    <script src="{{ url_for('admin_bp.static', filename='js/csrf.js') }}"></script>
 
     <script src="{{ url_for('admin_bp.static', filename='js/state.js') }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/ui.js") }}"></script>
@@ -136,6 +97,7 @@
     <script src="{{ url_for("admin_bp.static", filename="js/results.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/exam_builder.js") }}"></script>
     <script src="{{ url_for("admin_bp.static", filename="js/main.js") }}"></script>
+    <script src="{{ url_for('admin_bp.static', filename='js/actions.js') }}"></script>
 </body>
 
 </html>

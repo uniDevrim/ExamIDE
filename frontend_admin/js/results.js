@@ -69,7 +69,7 @@
                     <td>${resultText(r.grading === 'pending' ? 'Puanlanıyor' : r.grading === 'needs_review'
                         ? 'İnceleme gerekli' : r.score === undefined ? '—' : r.score + ' / ' + r.max_points)}</td>
                     <td>
-                        <button class="btn btn-sm btn-outline-primary" onclick="viewResultDetail(${i})" ${r.grading === 'pending' ? 'disabled' : ''}>
+                        <button class="btn btn-sm btn-outline-primary" data-click="viewResultDetail" data-value="${i}" ${r.grading === 'pending' ? 'disabled' : ''}>
                             <i class="bi bi-eye"></i> Kodu İncele
                         </button>
                     </td>

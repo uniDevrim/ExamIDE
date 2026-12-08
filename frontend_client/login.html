@@ -254,7 +254,7 @@
 <body>
 
     <!-- Theme Toggle -->
-    <button class="theme-toggle-corner" onclick="toggleTheme()" title="Tema Değiştir">
+    <button class="theme-toggle-corner" id="loginTheme" title="Tema Değiştir">
         <i class="bi bi-moon-fill" id="themeIcon"></i>
     </button>
 
@@ -306,14 +306,7 @@
         </div>
     </div>
 
-    <script>
-        function toggleTheme() {
-            const html = document.documentElement;
-            const isDark = html.getAttribute('data-theme') === 'dark';
-            html.setAttribute('data-theme', isDark ? 'light' : 'dark');
-            document.getElementById('themeIcon').className = isDark ? 'bi bi-sun-fill' : 'bi bi-moon-fill';
-        }
-    </script>
+    <script src="/login.js"></script>
 
 </body>
 </html>

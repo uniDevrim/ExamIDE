@@ -16,10 +16,10 @@ let serverClockOffset = 0;
 let activeDeadline = null;
 let rulesRead = false;
 
-function postJson(path, payload, keepalive = false) {
+function postJson(path, payload, keepalive = false, preferAsync = false) {
     return fetch(path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(preferAsync ? { Prefer: 'respond-async' } : {}) },
         body: JSON.stringify(payload),
         keepalive,
     });
@@ -534,10 +534,34 @@ async function testCode(event, stdin = null) {
     try {
         if (!await save || !stillViewing() || !canEdit()) return;
         const custom = stdin !== null;
-        const res = await postJson(custom ? '/api/client/run' : '/api/client/test', {
+        const path = custom ? '/api/client/run' : '/api/client/test';
+        const payload = {
             ...snapshot, language, already_saved: true, ...(custom ? { stdin_input: stdin } : {}),
-        });
-        const data = await res.json();
+        };
+        const request = () => postJson(path, payload, false, true);
+        let res = await request();
+        let data = await res.json();
+        let ticket = data.ticket;
+        for (let attempt = 0; attempt < 4 && res.status === 503 && data.code === 'execution_busy'; attempt++) {
+            const seconds = Math.max(Number(res.headers.get('Retry-After')) || 2, 2 ** attempt);
+            await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+            if (!stillViewing() || !canEdit()) return;
+            res = await request();
+            data = await res.json();
+            ticket = data.ticket;
+        }
+        const deadline = Date.now() + 95000;
+        while (res.status === 202 && Date.now() < deadline) {
+            preview.position = data.queue_position;
+            updateExamControls();
+            if (preview.position) outputElement.textContent = `Sırada: ${preview.position}`;
+            const second = Number(res.headers.get('Retry-After')) || 1;
+            await new Promise(resolve => setTimeout(resolve, second * 1000));
+            if (!stillViewing() || !canEdit()) return;
+            res = await fetch('/api/client/preview/' + encodeURIComponent(ticket));
+            data = await res.json();
+        }
+        if (res.status === 202) throw new Error('Çalıştırma sırası zaman aşımına uğradı.');
         if (!res.ok) {
             throw new Error(data.error || 'Sunucu hatası');
         }
@@ -940,7 +964,8 @@ function updateExamControls() {
     run.disabled = !enabled || Boolean(pendingPreview);
     document.getElementById('btnCustomInput').disabled = run.disabled;
     run.innerHTML = pendingPreview
-        ? '<i class="bi bi-hourglass-split"></i> Çalıştırılıyor...'
+        ? '<i class="bi bi-hourglass-split"></i> ' + (pendingPreview.position
+            ? `Sırada: ${escapeHtml(pendingPreview.position)}` : 'Çalıştırılıyor...')
         : '<i class="bi bi-play-fill"></i> Çalıştır';
 }
 

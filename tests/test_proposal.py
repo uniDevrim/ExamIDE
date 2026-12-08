@@ -4,6 +4,8 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import tempfile
 import unittest
 from contextlib import closing
@@ -20,10 +22,11 @@ from backend.driver_generator import generate_python_driver
 from backend.execution_pool import ExamManager, pool_manager
 from backend.grader_transport import RemoteSandbox
 from backend.process_review import pseudonym, review_flags
+from backend.preview_queue import PreviewQueue
 from backend.recover_drafts import recover
 from backend.sandbox import OutputLimitExceeded, Sandbox, SandboxUnavailable, compare_output, container_config, parse_results
 from backend.variants import questions_for
-from grader_service import create_runner
+from grader_service import create_runner, worker_exit
 
 
 EXAM = {
@@ -103,6 +106,90 @@ class ExamFlow(unittest.TestCase):
         self.assertEqual(self.admin.post("/api/admin/start_exam", json={}).status_code, 403)
         self.start()
         self.assertEqual(self.student.post("/api/client/save_code", json=[]).status_code, 400)
+
+    def test_replaced_and_revoked_student_sessions_are_rejected_after_restart(self):
+        self.start()
+        replacement = self.app.test_client()
+        self.assertEqual(replacement.post("/login", data={
+            "ogrenci_no": "12345", "access_code": self.code,
+        }, environ_overrides={"REMOTE_ADDR": "192.0.2.18"}).status_code, 302)
+        self.assertEqual(self.save({"q1": "old login"}).status_code, 401)
+        pool_manager.restore()
+        self.assertEqual(replacement.get("/api/client/my_codes").status_code, 200)
+        flags = review_flags(tm.process_history(EXAM["exam_id"], "12345"))
+        self.assertEqual([flag["kind"] for flag in flags], ["concurrent_login", "ip_change"])
+        path = "/api/admin/student/12345/session"
+        self.assertEqual(self.admin.delete(path).status_code, 403)
+        self.assertEqual(self.admin.delete(path, headers=self.csrf).status_code, 204)
+        self.assertEqual(replacement.get("/api/client/my_codes").status_code, 401)
+        audit = self.admin.get(f"/api/admin/exam/{EXAM['exam_id']}/audit").json
+        self.assertEqual([(entry["action"], entry["target"]) for entry in audit],
+                         [("revoke_student_session", "12345"), ("start", None)])
+
+    def test_admin_session_can_be_revoked_and_login_backoff_is_persisted(self):
+        rival = self.app.test_client()
+        self.assertEqual(rival.post("/admin/login", data={"access_code": "synthetic-token"}).status_code, 302)
+        sessions = self.admin.get("/api/admin/sessions").json
+        other = next(item["id"] for item in sessions if not item["current"])
+        self.assertEqual(self.admin.delete("/api/admin/sessions/" + other, headers=self.csrf).status_code, 204)
+        self.assertEqual(rival.get("/api/admin/students").status_code, 403)
+        address = {"REMOTE_ADDR": "192.0.2.21"}
+        for _ in range(5):
+            response = rival.post("/admin/login", data={"access_code": "wrong"}, environ_overrides=address)
+            self.assertEqual(response.status_code, 401)
+        response = rival.post("/admin/login", data={"access_code": "synthetic-token"}, environ_overrides=address)
+        self.assertEqual(response.status_code, 429)
+        self.assertGreater(int(response.headers["Retry-After"]), 0)
+
+    def test_document_response_uses_strict_script_policy(self):
+        response = self.student.get("/login")
+        self.assertIn("script-src 'self';", response.headers["Content-Security-Policy"])
+        self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+        self.assertIn("camera=()", response.headers["Permissions-Policy"])
+        self.assertIn(b'<script src="/login.js"></script>', response.data)
+
+    def test_metrics_are_admin_only_and_include_grading_backlog(self):
+        self.start()
+        pool_manager.queue_submission("12345", {})
+        self.assertEqual(self.student.get("/api/admin/metrics").status_code, 403)
+        response = self.admin.get("/api/admin/metrics")
+        self.assertEqual(response.json["grading"], {"pending": 1, "claimed": 0})
+        self.assertIn("run", response.json["execution"]["pools"])
+
+    def test_preview_overflow_is_ordered_and_restricted_to_submitting_session(self):
+        self.start()
+        slots = threading.BoundedSemaphore(1)
+        queue = PreviewQueue(slots, maximum=2)
+        seen = []
+
+        def grade(code, *_args, **_kwargs):
+            seen.append(code)
+            return []
+
+        slots.acquire()
+        with (patch.object(pool_manager, "preview_slots", slots), patch.object(pool_manager, "preview_queue", queue),
+              patch.object(pool_manager.sandbox, "grade", side_effect=grade)):
+            try:
+                def enqueue(code):
+                    return self.student.post("/api/client/test", headers={"Prefer": "respond-async"},
+                                             json={"question_id": "q1", "code": code})
+
+                first = enqueue("first")
+                second = enqueue("second")
+                self.assertEqual((first.status_code, second.status_code), (202, 202))
+                self.assertEqual(second.json["queue_position"], 2)
+                self.assertEqual(enqueue("overflow").status_code, 503)
+                url = "/api/client/preview/" + second.json["ticket"]
+                self.assertEqual(self.admin.get(url).status_code, 404)
+            finally:
+                slots.release()
+            for _ in range(100):
+                result = self.student.get(url)
+                if result.status_code != 202:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(seen, ["first", "second"])
 
     def test_exam_rejects_malformed_question_fields_before_start(self):
         for field, value in (
@@ -566,6 +653,51 @@ class ExamFlow(unittest.TestCase):
 
 
 class GraderBoundary(unittest.TestCase):
+    def test_grader_worker_exit_closes_the_warm_pool(self):
+        sandbox = unittest.mock.Mock()
+        worker = unittest.mock.Mock()
+        worker.wsgi.extensions = {"examide_sandbox": sandbox}
+        worker_exit(None, worker)
+        sandbox.close.assert_called_once_with()
+
+    def test_cold_mode_never_refills_even_with_pool_sizes_configured(self):
+        with patch.dict("os.environ", {"EXAMIDE_EXECUTION_STRATEGY": "cold", "EXAMIDE_POOL_SIZE": "7"}):
+            sandbox = Sandbox()
+        sandbox.start()
+        self.assertIsNone(sandbox.maintainer)
+        self.assertEqual(sandbox.metrics()["pools"]["run"]["target"], 0)
+        container = unittest.mock.Mock()
+        with patch.object(sandbox, "create_container", return_value=container) as create:
+            with sandbox.container("run"):
+                pass
+        create.assert_called_once_with("run", 128)
+        self.assertEqual(sandbox.metrics()["counters"]["run_pool_misses"], 1)
+
+    def test_pool_fills_compile_and_runtime_concurrently(self):
+        options = {"EXAMIDE_EXECUTION_STRATEGY": "warm-batch", "EXAMIDE_POOL_SIZE": "1",
+                   "EXAMIDE_RUN_POOL_SIZE": "1", "EXAMIDE_COMPILE_POOL_SIZE": "1"}
+        with patch.dict("os.environ", options):
+            sandbox = Sandbox()
+        both_phases = threading.Barrier(2, timeout=2)
+        filled = threading.Event()
+        fill = sandbox.fill_pool
+
+        def create(_phase):
+            both_phases.wait()
+            return unittest.mock.Mock()
+
+        def observe(phase):
+            result = fill(phase)
+            if all(pool["ready"] for pool in sandbox.metrics()["pools"].values()):
+                filled.set()
+            return result
+
+        with patch.object(sandbox, "create_container", side_effect=create), patch.object(sandbox, "fill_pool", side_effect=observe):
+            try:
+                sandbox.start()
+                self.assertTrue(filled.wait(4))
+            finally:
+                sandbox.close()
     def test_runner_checks_auth_and_only_accepts_execution_fields(self):
         sandbox = Sandbox()
         token = "r" * 32

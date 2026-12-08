@@ -2,21 +2,29 @@ import csv
 import io
 import json
 import os
+import re
 import secrets
 from datetime import datetime
 from pathlib import Path
 
-from flask import Blueprint, Response, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, Response, g, jsonify, redirect, render_template, request, send_file, session, url_for
 
 from .. import timemachine as tm
+from .. import login_store
 from ..execution_pool import pool_manager as exam
 from ..process_review import progsnap_export, review_flags
+from ..sandbox import SandboxUnavailable
 from ..variants import valid_id
-from .auth_routes import code_hash, valid_student_no
+from .auth_routes import code_hash, session_hash, valid_student_no
 
 template_dir = str(Path(__file__).resolve().parents[2] / "frontend_admin")
 admin_bp = Blueprint("admin_bp", __name__, template_folder=template_dir,
                      static_folder=template_dir, static_url_path="/static_admin")
+AUDITED_ACTIONS = {
+    "start_exam": "start", "transition": None, "timemachine_reset": "reset",
+    "export_progsnap2": "export_research", "export_grades": "export_grades",
+    "revoke_student_session": "revoke_student_session", "revoke_admin_session": "revoke_admin_session",
+}
 
 
 @admin_bp.before_request
@@ -32,6 +40,7 @@ def check_admin():
         if (not expected or not secrets.compare_digest(expected.encode(), received.encode())
                 or not secrets.compare_digest(expected.encode(), cookie.encode())):
             return jsonify(error="CSRF verification failed"), 403
+    g.audit_exam = (request.view_args or {}).get("exam_id", exam.exam_id)
 
 
 @admin_bp.after_request
@@ -42,9 +51,63 @@ def set_csrf_cookie(response):
     return response
 
 
+@admin_bp.after_request
+def audit_action(response):
+    endpoint = (request.endpoint or "").removeprefix("admin_bp.")
+    if (endpoint in AUDITED_ACTIONS and getattr(g, "audit_exam", None) is not None
+            and request.method != "HEAD" and 200 <= response.status_code < 300):
+        action = AUDITED_ACTIONS[endpoint] or request.path.rsplit("/", 1)[-1].removesuffix("_exam")
+        exam_id = response.json["exam_id"] if endpoint == "start_exam" else g.audit_exam
+        login_store.audit_action(exam_id, action, session_hash()[:12], getattr(g, "audit_target", None))
+    return response
+
+
 @admin_bp.get("/dashboard")
 def admin_dashboard():
     return render_template("admin.html")
+
+
+@admin_bp.get("/metrics")
+def metrics():
+    try:
+        execution = exam.sandbox.metrics()
+    except SandboxUnavailable:
+        return jsonify(error="Grader metrics unavailable"), 503
+    return jsonify(execution=execution, grading=tm.grading_backlog())
+
+
+@admin_bp.get("/exam/<exam_id>/audit")
+def exam_audit(exam_id):
+    if not valid_id(exam_id):
+        return jsonify(error="Invalid exam identifier"), 400
+    return jsonify(login_store.audit_history(exam_id))
+
+
+@admin_bp.get("/sessions")
+def sessions():
+    current = session_hash()
+    return jsonify([{**item, "current": item["id"] == current} for item in login_store.admin_logins()])
+
+
+@admin_bp.delete("/sessions/<identifier>")
+def revoke_admin_session(identifier):
+    if not re.fullmatch(r"[0-9a-f]{64}", identifier):
+        return jsonify(error="Invalid session identifier"), 400
+    if not login_store.revoke_login(identifier):
+        return jsonify(error="Session not found"), 404
+    g.audit_target = identifier[:12]
+    return "", 204
+
+
+@admin_bp.delete("/student/<student_no>/session")
+def revoke_student_session(student_no):
+    if not valid_student_no(student_no):
+        return jsonify(error="Invalid student identifier"), 400
+    with exam.lock:
+        if not login_store.revoke_student_login(exam.exam_id, student_no):
+            return jsonify(error="Session not found"), 404
+    g.audit_target = student_no
+    return "", 204
 
 
 @admin_bp.get("/students")

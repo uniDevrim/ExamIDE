@@ -193,7 +193,8 @@
                 block_insertion: 'Ani kod ekleme', writing_rate: 'Yüksek yazma hızı',
                 post_focus_insertion: 'Odak dönüşü sonrası kod ekleme', focus_gap: 'Odak kaybı',
                 paste: 'Yapıştırma girişimi', cut: 'Kesme girişimi', copy: 'Kopyalama girişimi',
-                reference: 'Sınav kaynağı açıldı'
+                reference: 'Sınav kaynağı açıldı', concurrent_login: 'Yeni giriş eski oturumu kapattı',
+                ip_change: 'IP adresi değişti'
             };
             const list = document.getElementById('playbackFlags');
             list.replaceChildren();

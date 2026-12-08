@@ -1,6 +1,6 @@
         <!-- Unified Code Viewer (İzle) -->
         <div class="accordion-panel" id="playbackAccordion" style="display:none;">
-            <div class="accordion-header" onclick="toggleAccordion('playbackAccordion')">
+            <div class="accordion-header" data-click="toggleAccordion" data-value="playbackAccordion">
                 <div class="accordion-title">
                     <i class="bi bi-eye-fill"></i>
                     Kod İzleme
@@ -19,11 +19,11 @@
                     </div>
                     <!-- Mode toggle buttons -->
                     <div style="display:flex; gap:4px;">
-                        <button id="btnModeLive" class="mode-toggle-btn active" onclick="_pbSetLiveMode()">
+                        <button id="btnModeLive" class="mode-toggle-btn active" data-click="_pbSetLiveMode">
                             <span style="width:7px; height:7px; border-radius:50%; background:var(--accent-success); display:inline-block; animation: pulse 1.5s infinite;"></span>
                             Canlı
                         </button>
-                        <button id="btnModeHistory" class="mode-toggle-btn" onclick="_pbSetHistoryMode()">
+                        <button id="btnModeHistory" class="mode-toggle-btn" data-click="_pbSetHistoryMode">
                             <i class="bi bi-clock-history" style="font-size:0.7rem;"></i>
                             Geçmiş Kayıtları
                         </button>
@@ -40,7 +40,7 @@
 
                 <!-- History slider (hidden in live mode) -->
                 <div id="playbackSliderRow" style="display:none; gap:10px; margin-bottom:10px; align-items:center;">
-                    <button id="btnPlayPause" class="btn btn-sm btn-primary" onclick="togglePlayback()" style="min-width:75px;">
+                    <button id="btnPlayPause" class="btn btn-sm btn-primary" data-click="togglePlayback" style="min-width:75px;">
                         <i class="bi bi-play-fill" id="playIcon"></i> Oynat
                     </button>
                     <input type="range" id="playbackSlider" class="form-range" min="0" max="0" value="0" style="flex:1;" oninput="onSliderInput()">

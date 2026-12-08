@@ -1,6 +1,7 @@
 """Single-use, network-disabled Docker execution for submissions."""
 
 import json
+import logging
 import math
 import os
 import secrets
@@ -8,8 +9,10 @@ import socket
 import struct
 import threading
 import time
-from collections import deque
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from . import driver_generator
 
@@ -21,11 +24,8 @@ LABEL = "examide.execution"
 USER = "10001:10001"
 IDLE_LIFETIME = 180
 WARM_REFRESH = 150
-CSPROJ = b"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
-<OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
-<AssemblyName>Submission</AssemblyName><NuGetAudit>false</NuGetAudit>
-<UseSharedCompilation>false</UseSharedCompilation>
-</PropertyGroup></Project>"""
+CSHARP_RUNTIME = b'''{"runtimeOptions":{"tfm":"net8.0",
+"framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}'''
 
 
 class SandboxUnavailable(Exception):
@@ -92,13 +92,25 @@ def parse_results(payload, nonce, count):
 
 
 DEFAULT_RUN_MEMORY = 128
+MIN_RUN_MEMORY = 64
+MAX_RUN_MEMORY = 512
+MIB = 1024 * 1024
+# CoreCLR's W^X allocator truncates a sparse anonymous file to 2 TiB on startup.
+MAX_FILE_BYTES = 2 * 1024**4
 
 
-def container_config(phase, memory_mib=DEFAULT_RUN_MEMORY):
+def configured_runtime():
+    runtime = os.getenv("EXAMIDE_CONTAINER_RUNTIME", "runc")
+    if runtime not in {"runc", "runsc"}:
+        raise ValueError("EXAMIDE_CONTAINER_RUNTIME must be runc or runsc")
+    return runtime
+
+
+def container_config(phase, memory_mib=DEFAULT_RUN_MEMORY, *, runtime=None):
     memory = f"{512 if phase == 'compile' else memory_mib}m"
     return {
         "command": ["sleep", str(IDLE_LIFETIME)],
-        "detach": True,
+        "privileged": False,
         "auto_remove": True,
         "init": True,
         "user": USER,
@@ -116,6 +128,12 @@ def container_config(phase, memory_mib=DEFAULT_RUN_MEMORY):
         "pids_limit": 64,
         "cpu_period": 100000,
         "cpu_quota": 100000,
+        "runtime": runtime or configured_runtime(),
+        "ulimits": [
+            {"Name": "nofile", "Soft": 256, "Hard": 256},
+            {"Name": "core", "Soft": 0, "Hard": 0},
+            {"Name": "fsize", "Soft": MAX_FILE_BYTES, "Hard": MAX_FILE_BYTES},
+        ],
         "labels": {"created_by": LABEL},
         "environment": {
             "HOME": "/work", "DOTNET_CLI_HOME": "/work",
@@ -125,14 +143,27 @@ def container_config(phase, memory_mib=DEFAULT_RUN_MEMORY):
     }
 
 
+def docker_create_config(api, image, phase, memory_mib=DEFAULT_RUN_MEMORY, *, runtime=None):
+    config = container_config(phase, memory_mib, runtime=runtime)
+    process = {key: config.pop(key) for key in ("command", "user", "working_dir", "labels", "environment")}
+    payload = api.create_container_config(image=image, host_config=api.create_host_config(**config), **process)
+    return {key: value for key, value in payload.items() if value is not None}
+
+
 class Sandbox:
     def __init__(self):
         self.strategy = os.getenv("EXAMIDE_EXECUTION_STRATEGY", "warm-batch")
         if self.strategy not in {"cold", "warm-single", "warm-batch"}:
             raise ValueError("Invalid EXAMIDE_EXECUTION_STRATEGY")
-        self.pool_size = max(0, int(os.getenv("EXAMIDE_POOL_SIZE", "3")))
         self.capacity = max(1, int(os.getenv("EXAMIDE_EXECUTION_SLOTS", "4")))
         self.pools = {phase: deque() for phase in ("compile", "run")}
+        pool_size = os.getenv("EXAMIDE_POOL_SIZE") or str(self.capacity)
+        self.pool_sizes = {phase: max(0, int(os.getenv(f"EXAMIDE_{phase.upper()}_POOL_SIZE") or pool_size))
+                           for phase in self.pools}
+        if self.strategy == "cold":
+            self.pool_sizes = dict.fromkeys(self.pools, 0)
+        compile_slots = max(1, min(self.capacity, int(os.getenv("EXAMIDE_COMPILE_SLOTS") or self.capacity)))
+        self.compile_slots = threading.BoundedSemaphore(compile_slots)
         self.pool_lock = threading.Lock()
         self.condition = threading.Condition()
         self.waiting = deque()
@@ -141,6 +172,13 @@ class Sandbox:
         self.client = None
         self.client_lock = threading.Lock()
         self.maintainer = None
+        self.refill = threading.Event()
+        self.metrics_lock = threading.Lock()
+        self.counters = Counter()
+        self.timing_counts = Counter()
+        self.timing_totals = Counter()
+        self.samples = defaultdict(lambda: deque(maxlen=1024))
+        self.trace = ContextVar("sandbox_trace", default=None)
 
     def connect(self):
         import docker
@@ -152,40 +190,114 @@ class Sandbox:
             return self.client
 
     def start(self):
-        if self.maintainer is None and self.strategy != "cold" and self.pool_size:
+        if self.maintainer is None and any(self.pool_sizes.values()):
             self.maintainer = threading.Thread(target=self.maintain, daemon=True)
             self.maintainer.start()
 
     def maintain(self):
-        while not self.stop.is_set():
-            for phase, ready in self.pools.items():
+        with ThreadPoolExecutor(max_workers=min(8, max(2, self.capacity * 2))) as workers:
+            while not self.stop.is_set():
+                self.refill.clear()
                 with self.pool_lock:
-                    expired = ready.popleft()[0] if ready and ready[0][1] <= time.monotonic() else None
-                    refill = len(ready) < self.pool_size
-                if expired:
-                    self.remove(expired)
-                if refill:
-                    try:
-                        container = self.create_container(phase)
-                        with self.pool_lock:
-                            if not self.stop.is_set():
-                                ready.append((container, time.monotonic() + WARM_REFRESH))
-                                continue
-                        self.remove(container)
-                    except Exception:
-                        self.stop.wait(2)
-                        break
-            self.stop.wait(0.25)
+                    now = time.monotonic()
+                    expired = []
+                    for ready in self.pools.values():
+                        while ready and ready[0][1] <= now:
+                            expired.append(ready.popleft()[0])
+                    missing = [phase for phase, ready in self.pools.items()
+                               for _ in range(self.pool_sizes[phase] - len(ready))]
+                for container in expired:
+                    self.count("pool_recycles")
+                    workers.submit(self.remove, container)
+                tasks = [workers.submit(self.fill_pool, phase) for phase in missing]
+                failures = sum(not task.result() for task in tasks)
+                if failures:
+                    self.stop.wait(2)
+                else:
+                    self.refill.wait(0.25)
+            for container in self.drain_pools():
+                workers.submit(self.remove, container)
+
+    def fill_pool(self, phase):
+        if self.stop.is_set():
+            return True
+        try:
+            container = self.create_container(phase)
+        except Exception:
+            self.count("pool_refill_errors")
+            return False
+        with self.pool_lock:
+            if not self.stop.is_set():
+                self.pools[phase].append((container, time.monotonic() + WARM_REFRESH))
+                return True
+        self.remove(container)
+        return True
+
+    def count(self, name):
+        with self.metrics_lock:
+            self.counters[name] += 1
+
+    @contextmanager
+    def timed(self, name):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            milliseconds = (time.monotonic() - start) * 1000
+            with self.metrics_lock:
+                self.samples[name].append(milliseconds)
+                self.timing_counts[name] += 1
+                self.timing_totals[name] += milliseconds
+            trace = self.trace.get()
+            if trace is not None:
+                trace[name] += milliseconds
+
+    @contextmanager
+    def log_execution(self, language, memory_mib):
+        trace = Counter()
+        token = self.trace.set(trace)
+        try:
+            yield
+        finally:
+            self.trace.reset(token)
+            logging.getLogger("gunicorn.error").info(json.dumps({
+                "event": "sandbox_execution", "language": language, "memory_mib": memory_mib,
+                **{key: round(value, 2) for key, value in trace.items()},
+            }))
+
+    def metrics(self):
+        with self.pool_lock:
+            pools = {phase: {"ready": len(ready), "target": self.pool_sizes[phase]}
+                     for phase, ready in self.pools.items()}
+        with self.condition:
+            active, queued = self.active, len(self.waiting)
+        with self.metrics_lock:
+            counters = dict(self.counters)
+            timings = {}
+            for name, samples in self.samples.items():
+                ordered = sorted(samples)
+                timings[name] = {
+                    "count": self.timing_counts[name], "total_ms": round(self.timing_totals[name], 2),
+                    "p50_ms": round(ordered[math.ceil(0.50 * len(ordered)) - 1], 2),
+                    "p95_ms": round(ordered[math.ceil(0.95 * len(ordered)) - 1], 2),
+                }
+        return {"strategy": self.strategy, "pools": pools, "active": active, "queued": queued,
+                "counters": counters, "timings": timings}
 
     def create_container(self, phase, memory_mib=DEFAULT_RUN_MEMORY):
         image = os.getenv("EXAMIDE_GRADER_IMAGE", IMAGE)
-        config = container_config(phase, memory_mib)
-        del config["detach"]
-        container = self.connect().containers.create(image, **config)
+        client = self.connect()
+        config = docker_create_config(client.api, image, phase, memory_mib)
+        container_id = client.api.create_container_from_config(config)["Id"]
+        self.count(f"{phase}_containers_created")
         try:
+            container = client.containers.get(container_id)
             container.start()
         except Exception:
-            self.remove(container)
+            try:
+                client.api.remove_container(container_id, force=True)
+            except Exception:
+                pass
             raise
         return container
 
@@ -195,11 +307,13 @@ class Sandbox:
         with self.condition:
             self.waiting.append(ticket)
             try:
-                available = self.condition.wait_for(
-                    lambda: self.waiting[0] is ticket and self.active < self.capacity,
-                    timeout=20,
-                )
+                with self.timed("queue_wait_ms"):
+                    available = self.condition.wait_for(
+                        lambda: self.waiting[0] is ticket and self.active < self.capacity,
+                        timeout=20,
+                    )
                 if not available:
+                    self.count("queue_timeouts")
                     raise SandboxUnavailable("Execution queue timed out")
                 self.active += 1
             finally:
@@ -224,20 +338,30 @@ class Sandbox:
     def container(self, phase, memory_mib=DEFAULT_RUN_MEMORY):
         from docker.errors import NotFound
 
-        while True:
-            with self.pool_lock:
-                ready = self.pools[phase]
-                container = ready.popleft()[0] if ready and memory_mib == DEFAULT_RUN_MEMORY else None
-            if container is None:
-                container = self.create_container(phase, memory_mib)
-                break
-            try:
-                container.reload()
-            except NotFound:
-                continue
-            if container.status == "running":
-                break
-            self.remove(container)
+        with self.timed("container_acquire_ms"):
+            while True:
+                with self.pool_lock:
+                    ready = self.pools[phase]
+                    item = ready.popleft() if self.pool_sizes[phase] and ready and memory_mib == DEFAULT_RUN_MEMORY else None
+                    if item:
+                        self.refill.set()
+                if item is None:
+                    self.count(f"{phase}_pool_misses")
+                    container = self.create_container(phase, memory_mib)
+                    break
+                container, expires = item
+                if expires <= time.monotonic():
+                    self.count("pool_recycles")
+                    self.remove(container)
+                    continue
+                try:
+                    container.reload()
+                except NotFound:
+                    continue
+                if container.status == "running":
+                    self.count(f"{phase}_pool_hits")
+                    break
+                self.remove(container)
         try:
             yield container
         finally:
@@ -245,14 +369,18 @@ class Sandbox:
 
     def close(self):
         self.stop.set()
+        self.refill.set()
         if self.maintainer:
-            self.maintainer.join(timeout=2)
+            self.maintainer.join(timeout=20)
+        for container in self.drain_pools():
+            self.remove(container)
+
+    def drain_pools(self):
         with self.pool_lock:
             remaining = [container for ready in self.pools.values() for container, _ in ready]
             for ready in self.pools.values():
                 ready.clear()
-        for container in remaining:
-            self.remove(container)
+        return remaining
 
     def exec(self, container, command, stdin=b"", timeout=10, limit=OUTPUT_LIMIT, env=None):
         api = self.connect().api
@@ -314,12 +442,11 @@ class Sandbox:
             command = ["g++", "-std=c++17", "-O2", "main.cpp", "-o", "app"]
             artifacts = ["app"]
         else:
-            sources = {"Program.cs": source, "Submission.csproj": CSPROJ}
-            command = ["dotnet", "build", "Submission.csproj", "--nologo", "--disable-build-servers",
-                       "--output", "/work/out", "-p:RestoreConfigFile=/etc/examide-nuget.config", "-m:1"]
-            artifacts = ["out/Submission.dll", "out/Submission.deps.json", "out/Submission.runtimeconfig.json"]
+            sources = {"Program.cs": source}
+            command = ["/usr/local/bin/compile-csharp"]
+            artifacts = ["Submission.dll"]
             if function:
-                command.append("-p:StartupObject=DriverProgram")
+                command.append("-main:DriverProgram")
 
         with self.container("compile") as container:
             for name, contents in sources.items():
@@ -333,17 +460,20 @@ class Sandbox:
                 if status:
                     raise SandboxUnavailable("Compiler output is missing")
                 files[name.rsplit("/", 1)[-1]] = contents
+            if language == "csharp":
+                files["Submission.runtimeconfig.json"] = CSHARP_RUNTIME
             return files, 0, b"", b""
 
     def execute(self, language, source, inputs, *, function=False, timeout=10,
                 memory_mib=DEFAULT_RUN_MEMORY, isolate_on_crash=False):
         """Compile once, then consume one runtime container per batch or case."""
         timeout = min(10, max(1, int(timeout)))
-        with self.slot():
+        with self.log_execution(language, memory_mib), self.slot():
             files = {"main.py": source.encode("utf-8")}
             command = ["python3", "-I", "/work/main.py"]
             if language != "python":
-                files, status, stdout, stderr = self.build(language, source.encode("utf-8"), function)
+                with self.compile_slots, self.timed("compile_ms"):
+                    files, status, stdout, stderr = self.build(language, source.encode("utf-8"), function)
                 if status:
                     return [(status, stdout, stderr, "compile")] * len(inputs)
                 command = ["./app"] if language == "cpp" else ["dotnet", "Submission.dll"]
@@ -358,10 +488,11 @@ class Sandbox:
                     if function:
                         run_command = ["sh", "-c", 'exec 3>&1 1>&2; exec "$@"', "run", *command]
                     try:
-                        result = self.exec(
-                            container, run_command, stdin, timeout,
-                            env={"EXAMIDE_NONCE": nonce} if nonce else None,
-                        )
+                        with self.timed("run_ms"):
+                            result = self.exec(
+                                container, run_command, stdin, timeout,
+                                env={"EXAMIDE_NONCE": nonce} if nonce else None,
+                            )
                         return (*result, "run")
                     except OutputLimitExceeded:
                         return 125, b"", b"Output exceeded 1 MiB", "output_limit"
