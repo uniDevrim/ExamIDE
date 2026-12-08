@@ -69,23 +69,38 @@ async function main() {
     const firstName = "O'Reilly <Lab>";
     const secondName = 'Second Lab';
     try {
-        await operator.goto(base + '/login?token=' + encodeURIComponent(process.env.EXAMIDE_ADMIN_TOKEN));
+        await operator.goto(base + '/admin/login');
+        await operator.locator('[name="access_code"]').fill(process.env.EXAMIDE_ADMIN_TOKEN);
+        await operator.locator('form button[type="submit"]').click();
         await operator.waitForFunction(() => typeof restoreExamState === 'function');
         const start = async definition => {
+            await operator.locator('#rosterFile').setInputFiles({
+                name: 'roster.csv', mimeType: 'text/csv',
+                buffer: Buffer.from('student_no,first_name,last_name\n' +
+                    firstId + ",O'Reilly,<Lab>\n" + secondId + ',Second,Lab\n'),
+            });
+            const [download] = await Promise.all([
+                operator.waitForEvent('download'),
+                operator.locator('#rosterForm button').click(),
+            ]);
+            const chunks = [];
+            for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+            const codes = Object.fromEntries(Buffer.concat(chunks).toString('utf8').trim().split(/\r?\n/).slice(1)
+                .map(row => row.split(',')));
+            assert.deepEqual(Object.keys(codes), [firstId, secondId]);
             await operator.locator('#jsonFileInput').setInputFiles({
                 name: 'synthetic.json', mimeType: 'application/json',
                 buffer: Buffer.from(JSON.stringify(definition)),
             });
             await operator.locator('#btnStart').click();
             await operator.waitForFunction(id => globalExamId === id && examState === 'running', definition.exam_id);
+            return codes;
         };
-        await start(exam);
+        const codes = await start(exam);
         await student.goto(base + '/login');
-        for (const [name, value] of Object.entries({ ogrenci_no: firstId, ad: "O'Reilly", soyad: '<Lab>' })) {
+        for (const [name, value] of Object.entries({ ogrenci_no: firstId, access_code: codes[firstId] })) {
             await student.locator('[name="' + name + '"]').fill(value);
         }
-        await student.locator('[name="bolum"]').selectOption({ index: 1 });
-        await student.locator('[name="sinif"]').selectOption('1');
         await student.locator('form').evaluate(form => form.submit());
         await student.waitForFunction(() => window.monaco && canEdit() && monacoEditor);
         const prompt = student.locator('.question-description');
@@ -110,8 +125,9 @@ async function main() {
 
         const override = process.env.EXAMIDE_SMOKE_COMPOSE_OVERRIDE;
         if (override) {
-            execFileSync('docker', ['compose', '-p', 'examide-proposal-smoke', '-f', 'docker-compose.yml',
-                '-f', override, 'restart', 'backend'], { stdio: 'inherit' });
+            execFileSync('docker', ['compose', '-p', process.env.EXAMIDE_SMOKE_PROJECT || 'examide-repair-smoke',
+                '-f', 'docker-compose.yml', '-f', override, 'up', '-d', '--no-deps', '--no-build',
+                '--force-recreate', 'backend'], { stdio: 'inherit' });
             await waitForBackend();
         }
         await student.reload();
@@ -164,7 +180,7 @@ async function main() {
 
         const second = await browser.newContext();
         await second.request.post(base + '/login', {
-            form: { ogrenci_no: secondId, ad: 'Second', soyad: 'Lab', bolum: 'CS', sinif: '1' },
+            form: { ogrenci_no: secondId, access_code: codes[secondId] },
         });
         const secondSave = await second.request.post(base + '/api/client/save_code', {
             data: { exam_id: examId, question_id: 'q1', code: secondCode },

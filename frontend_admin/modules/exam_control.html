@@ -41,6 +41,13 @@
                     <!-- Actions Section -->
                     <div class="actions-section">
                         <div class="actions-label"><i class="bi bi-play-circle"></i> Sınav İşlemleri</div>
+                        <form id="rosterForm" class="mb-3">
+                            <label for="rosterFile" class="form-label">Öğrenci listesi (CSV)</label>
+                            <input id="rosterFile" name="roster" class="form-control form-control-sm"
+                                   type="file" accept=".csv,text/csv" required>
+                            <button class="btn btn-sm btn-outline-primary mt-2">Erişim kodlarını oluştur ve indir</button>
+                            <div id="rosterStatus" class="small mt-2" role="status"></div>
+                        </form>
                         <div class="actions-grid">
                             <button class="btn-exam btn-start" id="btnStart" onclick="startExam()" disabled><i class="bi bi-play-fill"></i> Sınavı Başlat</button>
                             <button class="btn-exam btn-pause" id="btnPause" onclick="pauseExam()" disabled><i class="bi bi-pause-fill"></i> Duraklat</button>

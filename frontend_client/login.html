@@ -280,92 +280,27 @@
                 </div>
               {% endif %}
             {% endwith %}
-            <form action="/login" method="POST" class="login-form">
-
+            <form method="post" class="login-form">
+                {% if not instructor %}
                 <div class="form-group">
-                    <label class="form-label">
-                        <i class="bi bi-person-badge"></i>
-                        Öğrenci Numarası
-                    </label>
-                    <input
-                        class="form-input"
-                        type="text"
-                        name="ogrenci_no"
-                        placeholder="örn. 20210001"
-                        required
-                        autocomplete="off"
-                    >
+                    <label for="studentNo" class="form-label">Öğrenci Numarası</label>
+                    <input id="studentNo" class="form-input" name="ogrenci_no"
+                           maxlength="20" required autocomplete="username">
                 </div>
-
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="form-label">
-                            <i class="bi bi-person"></i>
-                            Ad
-                        </label>
-                        <input
-                            class="form-input"
-                            type="text"
-                            name="ad"
-                            placeholder="Adınız"
-                            required
-                        >
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">
-                            <i class="bi bi-person"></i>
-                            Soyad
-                        </label>
-                        <input
-                            class="form-input"
-                            type="text"
-                            name="soyad"
-                            placeholder="Soyadınız"
-                            required
-                        >
-                    </div>
+                {% endif %}
+                <div class="form-group">
+                    <label for="accessCode" class="form-label">{{ 'Yönetici Kodu' if instructor else 'Sınav Erişim Kodu' }}</label>
+                    <input id="accessCode" class="form-input" type="password"
+                           name="access_code" required autocomplete="off">
                 </div>
-
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="form-label">
-                            <i class="bi bi-mortarboard"></i>
-                            Bölüm
-                        </label>
-                        <select class="form-input" name="bolum" required>
-                            <option value="" disabled selected>Seçiniz</option>
-                            <option value="Bilgisayar Mühendisliği">Bilgisayar Mühendisliği</option>
-                            <option value="Mekanik Mühendisliği">Mekanik Mühendisliği</option>
-                            <option value="Elektrik-Elektronik Mühendisliği">Elektrik-Elektronik Mühendisliği</option>
-                            <option value="Makine Mühendisliği">Makine Mühendisliği</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">
-                            <i class="bi bi-layers"></i>
-                            Sınıf
-                        </label>
-                        <select class="form-input" name="sinif" required>
-                            <option value="" disabled selected>Seçiniz</option>
-                            <option value="1">1</option>
-                            <option value="2">2</option>
-                            <option value="3">3</option>
-                            <option value="4">4</option>
-                        </select>
-                    </div>
-                </div>
-
-                <button type="submit" class="btn-login">
-                    <i class="bi bi-box-arrow-in-right"></i>
-                    Sınava Giriş Yap
-                </button>
-
+                <button type="submit" class="btn-login">Giriş Yap</button>
             </form>
-
-            <!-- Footer -->
             <div class="login-footer">
-                <i class="bi bi-shield-check"></i>
-                Bilgileriniz güvenli şekilde iletilmektedir
+                {% if instructor %}
+                <a href="{{ url_for('auth.login') }}">Öğrenci girişi</a>
+                {% else %}
+                <a href="{{ url_for('auth.admin_login') }}">Öğretim elemanı girişi</a>
+                {% endif %}
             </div>
 
         </div>

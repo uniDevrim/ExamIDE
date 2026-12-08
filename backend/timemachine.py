@@ -103,6 +103,11 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS exams (
                     exam_id TEXT PRIMARY KEY
                 );
+                CREATE TABLE IF NOT EXISTS roster (
+                    exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
+                    first_name TEXT NOT NULL, last_name TEXT NOT NULL, code_hash TEXT NOT NULL,
+                    PRIMARY KEY (exam_id, student_no)
+                );
                 CREATE TABLE IF NOT EXISTS grade_jobs (
                     exam_id TEXT NOT NULL, student_no TEXT NOT NULL,
                     work TEXT NOT NULL, result TEXT,
@@ -134,8 +139,13 @@ def save_exam_session(
         conn = _get_conn()
         with closing(conn), conn:
             if new_exam:
+                count = conn.execute("UPDATE roster SET exam_id = ? WHERE exam_id = ''",
+                                     (exam_id,)).rowcount
+                if not count:
+                    raise ValueError("Import a student roster before starting the exam")
                 conn.execute("INSERT INTO exams VALUES (?)", (exam_id,))
                 conn.execute("DELETE FROM code_snapshots")
+                conn.execute("DELETE FROM students")
             conn.execute("""
                 INSERT INTO exam_session
                     (id, exam_id, state, language, exam_data_json,
@@ -178,6 +188,20 @@ def load_exam_session():
     if d["state"] == "idle" and not d["started_at"]:
         return None
     return d
+
+
+def stage_roster(rows):
+    with _lock, closing(_get_conn()) as conn, conn:
+        conn.execute("DELETE FROM roster WHERE exam_id = ''")
+        conn.executemany("INSERT INTO roster VALUES ('', ?, ?, ?, ?)", rows)
+
+
+def roster_student(exam_id, student):
+    with _lock, closing(_get_conn()) as conn:
+        return conn.execute(
+            "SELECT first_name, last_name, code_hash FROM roster WHERE exam_id = ? AND student_no = ?",
+            (exam_id, student),
+        ).fetchone()
 
 
 # ── students ──────────────────────────────────────────────────────────────────
@@ -251,6 +275,8 @@ def load_all_students() -> list[dict]:
 def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True):
     with _lock, closing(_get_conn()) as conn:
         with conn:
+            conn.execute("INSERT OR IGNORE INTO participants (exam_id, student_no) VALUES (?, ?)",
+                         (exam_id, student_no))
             mirrored = _write_snapshots(conn, exam_id, student_no, answers, language, trigger, update_latest)
         for row in mirrored:
             append_history(exam_id, student_no, row)
@@ -276,7 +302,8 @@ def _write_snapshots(conn, exam_id, student_no, answers, language, trigger, upda
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (exam_id, student_no, question_id, timestamp, trigger, code, language))
         mirrored.append({"timestamp": timestamp, "question_id": question_id,
-                         "code": code, "language": language, "kind": trigger})
+                         "code": code, "language": language, "kind": trigger,
+                         "applies_to_draft": update_latest})
     return mirrored
 
 
@@ -299,13 +326,15 @@ def process_history(exam_id, student_no):
     records = []
     # Legacy per-student files may contain frames written before the log table existed.
     try:
-        with open(path, encoding="utf-8") as stream:
+        with open(path, "rb") as stream:
             for line in stream:
                 try:
                     record = json.loads(line)
-                    if "kind" not in record:
+                    if (isinstance(record, dict) and "kind" not in record
+                            and isinstance(record.get("question_id"), str) and isinstance(record.get("code"), str)):
+                        datetime.fromisoformat(record["timestamp"])
                         records.append(record)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, KeyError):
                     continue
     except FileNotFoundError:
         pass
@@ -499,6 +528,7 @@ def reset_db():
             conn.executescript("""
                 DELETE FROM code_snapshots;
                 DELETE FROM students;
+                DELETE FROM roster WHERE exam_id = '';
                 UPDATE exam_session SET
                     state = 'idle',
                     language = NULL,

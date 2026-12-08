@@ -1,6 +1,7 @@
 """End-to-end smoke test for a disposable ExamIDE stack with synthetic identities."""
 
 import argparse
+import csv
 import io
 import os
 import time
@@ -28,10 +29,16 @@ def check(response, status=200):
     return response
 
 
-def student_session(base, student_id):
+def stage_roster(base, admin, students):
+    roster = "student_no,first_name,last_name\n" + "".join(f"{student},Synthetic,Learner\n" for student in students)
+    response = check(admin.post(base + "/api/admin/roster", files={"roster": ("roster.csv", roster)}, timeout=10))
+    return {row["student_no"]: row["access_code"] for row in csv.DictReader(io.StringIO(response.text))}
+
+
+def student_session(base, student_id, access_code):
     student = requests.Session()
     check(student.post(base + "/login", data={
-        "ogrenci_no": student_id, "ad": "Synthetic", "soyad": "Learner", "bolum": "CS", "sinif": "1",
+        "ogrenci_no": student_id, "access_code": access_code,
     }, timeout=10))
     return student
 
@@ -52,7 +59,7 @@ def load_exam(language, exam_id):
 
 def admin_session(base, token):
     admin = requests.Session()
-    check(admin.get(base + "/login", params={"token": token}, timeout=10))
+    check(admin.post(base + "/admin/login", data={"access_code": token}, timeout=10))
     admin.headers["X-CSRF-Token"] = admin.cookies["csrf_token"]
     return admin
 
@@ -61,13 +68,16 @@ def smoke(base, token, language, research=False):
     admin = admin_session(base, token)
     exam_id = "smoke_" + uuid4().hex
     student_id = "s" + uuid4().hex[:10]
-    student = student_session(base, student_id)
+    access_code = stage_roster(base, admin, [student_id])[student_id]
+    student = requests.Session()
     client = base + "/api/client"
     control = base + "/api/admin"
     for asset in ("/vendor/bootstrap/js/bootstrap.bundle.min.js", "/vendor/monaco/vs/loader.js",
                   "/vendor/monaco/vs/base/worker/workerMain.js", "/vendor/bootstrap-icons/fonts/bootstrap-icons.woff2"):
         check(student.get(base + asset, timeout=10))
     definition = load_exam(language, exam_id)
+    if language == "python":
+        definition["questions"]["2"]["run-time-limit"] = 1
     definition["questions"]["3"] = {
         "title": "Starter smoke test", "function_name": "display", "return_type": "string",
         "parameters": [{"name": "values", "type": "int[]"}],
@@ -75,6 +85,7 @@ def smoke(base, token, language, research=False):
     }
     check(admin.post(control + "/start_exam", json={"exam_data": definition}, timeout=10))
     try:
+        student = student_session(base, student_id, access_code)
         running = check(student.get(client + "/exam/status", timeout=10)).json()
         assert running["exam"]["exam_id"] == exam_id and "271828" not in str(running), running
         starter = running["questions"]["3"]["starter_code"]
@@ -91,6 +102,10 @@ def smoke(base, token, language, research=False):
                 "code": 'print("x" * 1100000)', "language": language,
             }, timeout=20)).json()
             assert limited["exit_code"] == 125 and "1 MiB" in limited["stderr"], limited
+            timed = check(student.post(client + "/test", json={
+                "exam_id": exam_id, "question_id": "q2", "code": "import time\ntime.sleep(20)",
+            }, timeout=20)).json()
+            assert timed["results"][0]["error_type"] == "timeout", timed
         answers = [{"question_id": "q1", "code": FUNCTION[language]},
                    {"question_id": "q2", "code": STDIN[language]}]
         check(student.post(client + "/save_code", json={"exam_id": exam_id, "answers": answers}, timeout=10))

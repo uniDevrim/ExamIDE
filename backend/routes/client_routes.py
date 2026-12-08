@@ -26,7 +26,7 @@ def check_student():
     if not session.get("is_admin"):
         student = student_id()
         with exam.lock:
-            known = student in exam.students
+            known = student in exam.students and session.get("exam_id") == exam.exam_id
         if not known:
             session.clear()
             return jsonify(error="Student login required"), 401
@@ -55,6 +55,7 @@ def answer_map(items, questions):
 def permit_edit(student, data):
     exam.refresh_state()
     return (exam.exam_state == "running" and data.get("exam_id", exam.exam_id) == exam.exam_id
+            and (not student or session.get("exam_id") == exam.exam_id)
             and (not student or tm.grade_result(exam.exam_id, student) is None))
 
 
@@ -63,12 +64,15 @@ def exam_status():
     student = student_id()
     if student:
         with exam.lock:
+            if session.get("exam_id") != exam.exam_id:
+                return jsonify(error="Exam changed"), 401
             exam.touch_student(student, request.remote_addr)
             if request.args.get("exam_id") == exam.exam_id:
                 key = question_key(request.args.get("question_id"), exam.exam_data.get("questions", {}))
                 if key is not None:
                     exam.visit_question(student, key)
-    return jsonify(exam.get_exam_status(student))
+            return jsonify(exam.get_exam_status(student))
+    return jsonify(exam.get_exam_status())
 
 
 @client_bp.post("/run")
@@ -87,10 +91,14 @@ def run_code():
             return jsonify(error="Invalid execution request"), 400
         if student and question is not None:
             tm.save_snapshots(exam.exam_id, student, {"q" + question: code}, language, "run")
+    if not exam.preview_slots.acquire(blocking=False):
+        return jsonify(error="Execution queue is busy. Please retry."), 503
     try:
         return jsonify(exam.sandbox.run_code(code, language, stdin))
     except Exception:
         return jsonify(stdout="", stderr="Execution service unavailable", exit_code=-1), 503
+    finally:
+        exam.preview_slots.release()
 
 
 @client_bp.post("/test")
@@ -114,10 +122,14 @@ def test_code():
                               update_latest=data.get("already_saved") is not True)
         question = questions[key]
         cases = question.get("test-cases", [])
+    if not exam.preview_slots.acquire(blocking=False):
+        return jsonify(error="Execution queue is busy. Please retry."), 503
     try:
         results = exam.sandbox.grade(answers["q" + key], language, question, cases[:2])
     except SandboxUnavailable:
         return jsonify(error="Grading service unavailable"), 503
+    finally:
+        exam.preview_slots.release()
     return jsonify(
         results=results, passed_count=sum(result["passed"] for result in results),
         visible_count=len(results), hidden_count=len(cases) - len(results), total_count=len(cases),
@@ -137,7 +149,6 @@ def save_code():
             answers = answer_map(data.get("answers", [data]), exam.exam_data["questions"])
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
-        tm.add_participant(exam.exam_id, student)
         tm.save_snapshots(exam.exam_id, student, answers, exam.active_language, "autosave")
         return jsonify(status="saved")
 
@@ -145,6 +156,8 @@ def save_code():
 @client_bp.get("/my_codes")
 def my_codes():
     with exam.lock:
+        if student_id() and session.get("exam_id") != exam.exam_id:
+            return jsonify(error="Exam changed"), 401
         if request.args.get("exam_id", exam.exam_id) != exam.exam_id:
             return jsonify(error="Exam changed"), 409
         return jsonify(tm.load_student_codes(student_id()))
@@ -158,6 +171,8 @@ def submit():
     data = request.get_json()
     with exam.lock:
         exam.refresh_state()
+        if session.get("exam_id") != exam.exam_id:
+            return jsonify(error="Exam changed"), 401
         exam_id = data.get("exam_id", exam.exam_id)
         if not valid_id(exam_id):
             return jsonify(error="Invalid exam"), 400
@@ -212,7 +227,8 @@ def research_consent():
     student = student_id()
     data = request.get_json()
     with exam.lock:
-        if (not student or not exam.get_exam_status(student)["research_opt_in"]
+        if (not student or session.get("exam_id") != exam.exam_id
+                or not exam.get_exam_status(student)["research_opt_in"]
                 or data.get("exam_id") != exam.exam_id or type(data.get("consent")) is not bool):
             return jsonify(error="Invalid or unavailable consent form"), 400
         tm.set_consent(exam.exam_id, student, data["consent"])

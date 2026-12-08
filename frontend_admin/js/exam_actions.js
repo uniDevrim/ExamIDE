@@ -1,4 +1,28 @@
 let examStatusRequest = 0;
+const rosterForm = document.getElementById('rosterForm');
+
+rosterForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = rosterForm.querySelector('button');
+    const status = document.getElementById('rosterStatus');
+    button.disabled = true;
+    try {
+        const response = await fetch('/api/admin/roster', { method: 'POST', body: new FormData(rosterForm) });
+        if (!response.ok) throw new Error((await response.json()).error || 'Liste yüklenemedi.');
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'access-codes.csv';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        rosterForm.reset();
+        status.textContent = 'Liste hazır. Erişim kodlarını öğrencilere ayrı ayrı iletin.';
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
 
 async function applyExamAction(action, body) {
     if (examActionPending) return false;
@@ -32,7 +56,10 @@ async function startExam() {
         language: selected.data.language,
         exam_data: selected.data
     });
-    if (started && loadedFile === selected) removeFile(false);
+    if (started) {
+        document.getElementById('rosterStatus').textContent = '';
+        if (loadedFile === selected) removeFile(false);
+    }
 }
 
 function pauseExam() {

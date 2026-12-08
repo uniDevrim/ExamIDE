@@ -38,10 +38,12 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 
 ## Verification on this branch
 
-- Ten automated backend tests cover authorization, exam transitions, recovery, draft ordering, variants, grading boundaries, review signals and the consent-scoped archive.
-- Docker Desktop integration tests completed Python, C++ and C# exams using function and standard-input questions. They exercised public previews, private grading, pause/resume, history, local frontend assets and research export. The Python test also exercised the 1 MiB output limit.
-- Docker inspection confirmed both memory profiles, the network-disabled non-root runtime, a read-only root, the PID/CPU limits and the absence of privileged mode on the socket proxy.
-- Headless Chromium loaded the instructor dashboard, student login and Monaco editor, ran a Python preview, and restored the answer after reload with all external browser requests blocked.
+- Twenty-seven backend tests cover authorization, roster-based reconnect, exam transitions, draft ordering and recovery, grading boundaries, review signals, and the consent-scoped ProgSnap2 v8 archive.
+- Docker Desktop integration tests completed Python, C++ and C# exams through Nginx and the separate grader. They covered function and standard-input questions, public previews, private grading, pause/resume, history, local assets and research export. The Python test also exercised the 1 MiB output limit.
+- Docker inspection confirmed the backend's separation from the Docker control network, both grader memory profiles, network isolation, non-root execution, read-only roots, PID/CPU limits and the proxy's unprivileged mode.
+- Headless Chromium loaded the instructor dashboard, downloaded roster codes, signed in a student, ran a Python preview and restored the answer after the backend was recreated. All external browser requests were blocked. A separate loopback test verified certificate trust and secure cookies over HTTPS, then confirmed that Nginx reached a new backend IP without restarting.
+- A grading service outage returned 503 for a preview while autosave and submission stayed available. The queued submission was graded after the service restarted.
+- One 30-client Python warm-batch round per condition on Docker Desktop returned 30 successes with throttling disabled (P95 6.77 s). With throttling enabled, all clients shared one source IP and Nginx returned nine 429 responses (P95 4.86 s across 21 successes). These are smoke results on Docker Desktop. The native Linux capacity experiment remains open.
 - A process-stop smoke test recovered six out of six acknowledged drafts in each of SQLite FULL and NORMAL mode. This check used synthetic data and one stop per mode.
 - One ten-client Python warm-batch smoke round returned zero errors. Its median was 1.33 s and its P95 was 2.03 s on Docker Desktop. It is outside the proposed 60-client native Linux performance experiment.
 - The 40-scenario synthetic review check produced validation precision 0.89, recall 0.80 and F1 0.84. Real pilot results require institutional approval and participation.

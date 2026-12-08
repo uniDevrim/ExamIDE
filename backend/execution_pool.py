@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from . import timemachine as tm
 from .driver_generator import generate_starter_code
-from .sandbox import Sandbox
+from .grader_transport import configured_sandbox
 from .variants import (InvalidQuestion, duration_seconds, questions_for, validate_exam,
                        validate_question, validate_question_metadata)
 
@@ -21,7 +21,10 @@ from .variants import (InvalidQuestion, duration_seconds, questions_for, validat
 class ExamManager:
     def __init__(self):
         self.lock = threading.RLock()
-        self.sandbox = Sandbox()
+        self.sandbox = configured_sandbox()
+        # Leave at least 16 of the Compose worker's 64 threads for exam and autosave requests.
+        previews = int(os.getenv("EXAMIDE_PREVIEW_SLOTS", "48"))
+        self.preview_slots = threading.BoundedSemaphore(max(1, min(previews, 48)))
         self.students = {}
         self.exam_state = "idle"
         self.exam_data = {}
@@ -124,6 +127,7 @@ class ExamManager:
             self.exam_paused_at = None
             self.exam_ended_at = None
             self.exam_total_paused_secs = 0
+            self.students.clear()
 
     def set_exam_state(self, state):
         with self.lock:
@@ -270,7 +274,7 @@ class ExamManager:
             code = work["answers"].get(question_id, "")
             cases = question.get("test-cases", [])
             if code.strip():
-                tests = self.sandbox.grade(code, work["language"], question, cases)
+                tests = self.sandbox.grade(code, work["language"], question, cases, final=True)
             else:
                 tests = [{"passed": False, "status": "unanswered"} for _ in cases]
             passed = sum(test["passed"] for test in tests)

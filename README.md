@@ -4,27 +4,32 @@ ExamIDE, yerel laboratuvar ağında programlama sınavı düzenlemek ve Python, 
 
 ## Kurulum
 
-Docker Engine ve Docker Compose kullanın. İmajları ve ön yüz paketlerini bağlantı açıkken hazırlayın. Yerel ağ oturumundan önce laboratuvar ana makinesinin dış ağ erişimini kurumun ağ yapılandırmasıyla sınırlandırın. Yalnızca Nginx'in HTTP portu istemcilere açılır. Arka uç, Docker vekili ve öğrenci programları ayrı ağ sınırlarında çalışır.
+Docker Engine ve Docker Compose 2.24.4 veya üstünü kullanın. İmajları ve ön yüz paketlerini bağlantı açıkken hazırlayın. Yerel ağ oturumundan önce laboratuvar ana makinesinin dış ağ erişimini kurumun ağ yapılandırmasıyla sınırlandırın. Nginx laboratuvara HTTPS sunar. Arka uç, değerlendirme servisi ve Docker vekili ayrı iç ağlarda çalışır.
 
-Kökteki `.env` dosyasına laboratuvar adresini ve her kurulum için ayrı, kalıcı bir oturum anahtarı ekleyin.
+Kökteki `.env` dosyasına laboratuvar arayüzünün IP adresini ve birbirinden farklı üç rastgele değer ekleyin. Her değer için `python -c "import secrets; print(secrets.token_urlsafe(32))"` komutunu ayrı ayrı çalıştırabilirsiniz. Kurumun laboratuvar tarayıcılarında güvenilen sertifikayı ve anahtarını `EXAMIDE_TLS_DIR` dizinine `fullchain.pem` ve `privkey.pem` adlarıyla yerleştirin. Öğrencilerin kullanacağı HTTPS adresinin adı sertifikayla eşleşmelidir.
 
 ```dotenv
-BASE_URL=http://192.168.1.20
+EXAMIDE_LAB_BIND=192.168.1.20
+EXAMIDE_TLS_DIR=./nginx/tls
 SECRET_KEY=<uzun-rastgele-oturum-anahtari>
+EXAMIDE_ADMIN_TOKEN=<ogretim-elemani-giris-kodu>
+EXAMIDE_GRADER_TOKEN=<ayri-ic-degerlendirme-anahtari>
 EXAMIDE_SQLITE_SYNC=FULL
 EXAMIDE_EXECUTION_STRATEGY=warm-batch
 ```
 
 ```bash
-docker compose pull docker-proxy nginx
+docker compose pull docker-proxy
 docker compose build
-docker compose up -d --no-build --pull never
-docker compose logs backend
+docker compose up -d --no-build --pull never --wait
+docker compose ps
 ```
 
-Öğrenciler `BASE_URL/login` adresini kullanır. Öğrenci kimliği giriş formundan alınır ve gözetimli laboratuvar oturumunda doğrulanır. Öğretim elemanı bağlantısı arka uç başlangıç günlüğüne yazılır. Sınav verisi `grader_data` adlı yerel Docker biriminde tutulur. Var olan birimlerde yükseltmeden önce yedek alın. Önceki kurulum veriyi root olarak yazdıysa, mevcut birimin `/app/grader` içeriğinin arka uç UID/GID 10001 tarafından yazılabilir olması gerekir.
+Öğretim elemanı `/admin/login` sayfasına yönetici kodunu girer. Her oturumdan önce panelde bir UTF-8 CSV yükleyin. Sütunlar `student_no,first_name,last_name` olmalıdır. İndirilen erişim kodlarını öğrencilere ayrı ayrı iletin. Liste tekrar yüklenirse başlamamış oturumun kodları yenilenir. Sınav başladıktan sonra öğrenciler `/login` adresine öğrenci numarası ve erişim koduyla girer. Bağlantı kesilirse aynı kodla tekrar girebilirler.
 
-Monaco, Bootstrap, ikon yazı tipi ve JavaScript çalışanları yerel olarak sunulur. Arayüz metni için sistem yazı tipleri kullanılır. Docker dışında geliştirirken `frontend-assets` dizininde `npm ci` ve `npm run build` komutlarını çalıştırın. Ardından proje kökünde `pip install -r backend/requirements.txt` ve `python run.py` çalıştırın. Grader için Docker erişimi gerekir.
+Sınav verisi `grader_data` adlı yerel Docker biriminde tutulur. Yükseltme öncesinde aktif oturumu kapatın ve birimi yedekleyin. Önceki kurulum veriyi root olarak yazdıysa, mevcut birimin `/app/grader` içeriğinin arka uç UID/GID 10001 tarafından yazılabilir olması gerekir.
+
+Nginx, Monaco, Bootstrap, ikon yazı tipi ve JavaScript çalışanlarını yerel olarak sunar. Arayüz metni için sistem yazı tipleri kullanılır. Docker dışında geliştirirken `frontend-assets` dizininde `npm ci` ve `npm run build` komutlarını çalıştırın. Ardından proje kökünde `pip install -r backend/requirements.txt` ve `python run.py` çalıştırın. Yerel yönetici girişi için `EXAMIDE_ADMIN_TOKEN` ayarlayın. Yerel yürütme için Docker erişimi gerekir.
 
 ## Sınav tanımlama
 
@@ -62,9 +67,19 @@ Soru sırası ve soru değişkenleri oturum, öğrenci ve sunucu tohumuna bağl�
 
 Derleme 512 MiB, yürütme 128 MiB bellek sınırı olan tek kullanımlık konteynerler kullanır. Linux konteynerlerinde ağ kapalıdır. Kök dosya sistemi salt okunurdur ve çalışma alanı sınırlıdır. Standart çıktı ve hata akışı toplam 1 MiB ile sınırlıdır. `EXAMIDE_EXECUTION_SLOTS` eşzamanlı işleri, `EXAMIDE_POOL_SIZE` hazır konteyner sayısını ayarlar. Bunlar varsayılan olarak 4 ve her aşama için 3'tür.
 
-Fonksiyon sürücüleri sonuç çerçevesini nonce ve fd 3 üzerinden iletir. Kod ve sürücü aynı süreçte çalıştığı için bu çerçeve bir güven sınırı sayılmaz. Girdiler standart girdiden sağlanır. Beklenen değerler, karşılaştırma ve puanlama sunucuda kalır. Docker soket vekili Docker kontrol ağına bağlı ayrıcalıksız bir servistir. Docker API yetkisi taşıdığı için bu ağa yalnızca dağıtımın güvenilen servislerini bağlayın. Docker Linux izolasyonu ortak bir çekirdeğe dayanır. Rootless Docker veya gVisor değerlendirmesi laboratuvar çalışmasının bir parçasıdır.
+Arka uç aynı anda 48 önizleme isteğine kadar kabul eder. Kalan 16 iş parçacığı otomatik kayıt ve sınav denetimi gibi istekler için kullanılabilir. Daha düşük bir sınır için `EXAMIDE_PREVIEW_SLOTS` ayarlanabilir. Kuyruk dolduğunda veya bekleme süresi aşıldığında tarayıcı yeniden deneme yanıtı alır.
+
+Fonksiyon sürücüleri sonuç çerçevesini nonce ve fd 3 üzerinden iletir. Kod ve sürücü aynı süreçte çalışır. Girdiler standart girdiden sağlanır. Her özel test girdisi son değerlendirmede ayrı bir çalışma konteynerine iletilir. Beklenen değerler, karşılaştırma ve puanlama Flask uygulamasında kalır. Docker vekiline yalnızca değerlendirme servisi bağlanır. Vekilin Docker API yetkisi ve Docker Linux'un ortak çekirdeği kurulumun güven modeline dahildir. Rootless Docker ve gVisor ölçümleri laboratuvar çalışmasının bir parçasıdır.
 
 Tarayıcı değişen cevapları 10 saniyede bir kaydeder. Sınavın durumu, duraklatma zamanı, öğrenci kodu ve puanlama kuyruğu SQLite WAL ile disk üzerinde tutulur. Sunucu son kaydedilen sınavı açılışta yükler. Sınav bitince, istemci bağlantısı kesilmiş olsa bile kaydedilen cevaplar sıraya alınır. Zamanlayıcı, aktif sınav sırasında sunucu kapalı kaldığında duvar saatiyle ilerler. Duraklatılmış sınavın süresi sabit kalır. Son başarılı otomatik kayıttan sonraki düzenlemeler tarayıcı ya da ağ kesintisinde kaybolabilir.
+
+SQLite dosyası zarar görürse, arka uç durdurulduktan sonra aynı açık sınavı içeren tutarlı bir SQLite yedeğinin kopyasını hazırlayın. Ayrı yedek almaya SQLite `.backup` komutunu veya Python SQLite backup API'sini kullanın. JSONL dosyalarını ayrı bir yerel yedek konumunda saklayın. Şu komutu önce önizleme için, ardından sonucu doğrulayıp `--apply` ile çalıştırın. İncelenen kopyayı etkin veritabanı olarak kullanmadan önce mevcut veritabanını ve WAL dosyalarını arşivleyin.
+
+```bash
+python -m backend.recover_drafts --database /recovery/timemachine.db --history /recovery/history --exam-id exam_123
+```
+
+Kurtarma, yedekteki oturum, öğrenci listesi, izin ve puanlama bilgilerini kullanır. Daha yeni JSONL taslakları ve boşaltılan cevaplar geri eklenebilir. Eski JSONL kayıtlarında taslağa uygulanma bilgisi bulunmayan test ve çalıştırma kayıtları atlanır.
 
 ## İnceleme ve araştırma
 
@@ -76,20 +91,21 @@ Kurumun araştırma izni ve bilgilendirilmiş gönüllü olur süreci hazır old
 
 ```bash
 python -m unittest discover -s tests -v
-python tests/live_smoke.py http://localhost --languages python cpp csharp
-python tests/benchmark.py performance http://localhost python warm-batch --clients 10 --output run.csv
+docker compose -p examide-repair-smoke -f docker-compose.yml -f tests/compose.smoke.yml up --build -d --wait
+python tests/live_smoke.py http://127.0.0.1:5083 --languages python cpp csharp --research
+python tests/benchmark.py performance http://127.0.0.1:5083 python warm-batch --clients 10 --output run.csv
 python -m tests.review_scenarios
 ```
 
-Canlı testler için `EXAMIDE_ADMIN_TOKEN` değerini çalıştıran kabuğa ekleyin ve sentetik bir deneme kurulumu kullanın. `live_smoke.py` ile araştırma dışa aktarımı da `--research` seçeneğiyle denenebilir. Yük deneyi argument olarak kaydedilen stratejiye karşılık gelen `EXAMIDE_EXECUTION_STRATEGY` ile başlatılmış sunucuda çalıştırılır. 10, 30, 60 ve 90 istemcili her hücrede varsayılan olarak üç ısınma ve 30 ölçüm turu vardır. Tek kaynak IP üzerinden yürütülen deneylerde Nginx hız sınırının etkisini ayrı ölçün. Grader performansını ölçen çalışmayı ayrılmış Linux ana makinesinde doğrudan backend hizmeti üzerinden yürütün.
+Canlı testlerde sentetik Compose kurulumunu kullanın ve `EXAMIDE_ADMIN_TOKEN=smoke-only-examide-admin-code` değerini test kabuğuna ekleyin. Yük deneyi, komut satırındaki stratejiye karşılık gelen `EXAMIDE_EXECUTION_STRATEGY` ile başlatılmış sunucuda çalıştırılır. 10, 30, 60 ve 90 istemcili her hücrede varsayılan olarak üç ısınma ve 30 ölçüm turu vardır. Sınır açıkken `--rate-limit on` kullanın. Etkisini karşılaştırmak için sentetik kurulumun Compose komutuna `-f tests/compose.unlimited.yml` ekleyin ve testi `--rate-limit off` ile başlatın. Bu ek yapılandırma yerel sentetik ortam içindir.
 
-Playwright ve Chromium kuruluysa tarayıcı regresyon testi `node tests/browser_smoke.cjs http://127.0.0.1:5083` komutuyla çalışır. Ayrı bir dizindeki `playwright-core` paketi için `EXAMIDE_PLAYWRIGHT_PACKAGE` ile paket yolunu belirtin. `examide-proposal-smoke` adlı sentetik Compose kurulumunun ek yapılandırma dosyası `EXAMIDE_SMOKE_COMPOSE_OVERRIDE` olarak verildiğinde test arka ucu yeniden başlatıp kayıtlı taslağı doğrular.
+Playwright ve Chromium kuruluysa tarayıcı regresyon testi `node tests/browser_smoke.cjs http://127.0.0.1:5083` komutuyla çalışır. Ayrı bir dizindeki `playwright-core` paketi için `EXAMIDE_PLAYWRIGHT_PACKAGE` ile paket yolunu belirtin. `EXAMIDE_SMOKE_COMPOSE_OVERRIDE=tests/compose.smoke.yml` ile test arka uç konteynerini yeniden oluşturur ve Nginx üzerinden kayıtlı taslağı doğrular.
 
-`python tests/analyze_runs.py cold.csv warm-single.csv warm-batch.csv` aynı dil ve istemci sayısındaki turları karşılaştırır. Çıktı bootstrap aralıklarını, Cliff's delta ve Holm düzeltmeli permütasyon testi değerlerini içerir. Bu analiz başarılı isteklerin gecikmesini kullanır. Hata oranlarını ham CSV dosyalarından ayrıca raporlayın.
+`python tests/analyze_runs.py cold.csv warm-single.csv warm-batch.csv` aynı dil, istemci sayısı ve hız sınırı koşulundaki turları karşılaştırır. Çıktı istek durumlarını ve hata sayısını, başarılı isteklerin gecikmeleri için de bootstrap aralıklarını, Cliff's delta ve Holm düzeltmeli permütasyon testi değerlerini içerir.
 
 ```bash
-python tests/benchmark.py checkpoint http://localhost --clients 60 --output acknowledged.json
-python tests/benchmark.py recover http://localhost --input acknowledged.json
+python tests/benchmark.py checkpoint http://127.0.0.1:5083 --clients 60 --output acknowledged.json
+python tests/benchmark.py recover http://127.0.0.1:5083 --input acknowledged.json
 ```
 
-İki komut arasında ayrılmış test sunucusunda planlanan kesintiyi uygulayın. `NORMAL` ve `FULL` modları ayrı ölçülür. Anlık görüntü geri yükleme oranı, test isteği gecikmeleri ve hata yanıtları gözlemlenebilir. İnceleme kuralları için sentetik senaryo komutu ayrı kalibrasyon ve doğrulama bölümlerinde kesinlik, duyarlılık ve F1 verir. Faktöriyel deney, güç kesintisi benzetimi, etik izin ve gerçek öğrenci pilotu tamamlandığında sonuçlar [PLAN.md](PLAN.md) ölçütlerine göre raporlanır.
+İki komut arasında ayrılmış test sunucusunda planlanan kesintiyi uygulayın. Çıktı dosyası sentetik erişim kodları içerir ve test tamamlandığında silinebilir. `NORMAL` ve `FULL` modları ayrı ölçülür. Anlık görüntü geri yükleme oranı, test isteği gecikmeleri ve hata yanıtları gözlemlenebilir. İnceleme kuralları için sentetik senaryo komutu ayrı kalibrasyon ve doğrulama bölümlerinde kesinlik, duyarlılık ve F1 verir. Faktöriyel deney, güç kesintisi benzetimi, etik izin ve gerçek öğrenci pilotu tamamlandığında sonuçlar [PLAN.md](PLAN.md) ölçütlerine göre raporlanır.

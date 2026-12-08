@@ -82,6 +82,8 @@ def parse_results(payload, nonce, count):
     for index, row in enumerate(rows):
         if not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index:
             raise ValueError("Invalid result index")
+        if any(not isinstance(row.get(field, ""), str) for field in ("stdout", "message", "error_type")):
+            raise ValueError("Invalid result metadata")
         if row.get("status") == "success" and "output" in row:
             continue
         if row.get("status") != "error":
@@ -252,7 +254,7 @@ class Sandbox:
     def exec(self, container, command, stdin=b"", timeout=10, limit=OUTPUT_LIMIT, env=None):
         api = self.connect().api
         exec_id = api.exec_create(
-            container.id, ["timeout", "--signal=KILL", f"{timeout}s", *command],
+            container.id, ["timeout", "--kill-after=1s", f"{timeout}s", *command],
             stdin=True, stdout=True, stderr=True, environment=env,
         )["Id"]
         stream = api.exec_start(exec_id, socket=True)
@@ -375,14 +377,14 @@ class Sandbox:
         return {"exit_code": status, "stdout": stdout.decode("utf-8", "replace"),
                 "stderr": stderr.decode("utf-8", "replace"), "duration": round(time.monotonic() - started, 3)}
 
-    def grade(self, code, language, question, cases):
+    def grade(self, code, language, question, cases, *, final=False):
         if not cases:
             return []
         expected = [case.get("expected", case.get("output", "")) for case in cases]
         name = question.get("function_name")
         groups = [[case] for case in cases]
         if name and self.strategy == "warm-batch":
-            groups = [cases]
+            groups = [cases[:2], *groups[2:]] if final else [cases]
         inputs = []
         for group in groups:
             if name:

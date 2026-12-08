@@ -1,14 +1,17 @@
+import csv
+import io
 import json
 import os
 import secrets
 from pathlib import Path
 
-from flask import Blueprint, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, Response, jsonify, redirect, render_template, request, send_file, session, url_for
 
 from .. import timemachine as tm
 from ..execution_pool import pool_manager as exam
 from ..process_review import progsnap_export, review_flags
 from ..variants import valid_id
+from .auth_routes import code_hash, valid_student_no
 
 template_dir = str(Path(__file__).resolve().parents[2] / "frontend_admin")
 admin_bp = Blueprint("admin_bp", __name__, template_folder=template_dir,
@@ -19,7 +22,7 @@ admin_bp = Blueprint("admin_bp", __name__, template_folder=template_dir,
 def check_admin():
     if not session.get("is_admin"):
         if request.endpoint == "admin_bp.admin_dashboard":
-            return redirect(url_for("auth.login"))
+            return redirect(url_for("auth.admin_login"))
         return jsonify(error="Unauthorized"), 403
     if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
         expected = session.get("csrf_token", "")
@@ -58,7 +61,7 @@ def start_exam():
     if not isinstance(payload, dict) or not isinstance(payload.get("exam_data"), dict):
         return jsonify(error="An exam JSON file is required"), 400
     data = payload["exam_data"]
-    if "exam_id" not in data:
+    if data.get("exam_id") in (None, ""):
         data["exam_id"] = "exam_" + secrets.token_hex(8)
     language = str(payload.get("language", data.get("language", ""))).lower().strip()
     try:
@@ -74,6 +77,44 @@ def start_exam():
     except (ValueError, OverflowError, KeyError, TypeError) as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(status="Exam started", mode=language, exam_id=exam.exam_id)
+
+
+@admin_bp.post("/roster")
+def import_roster():
+    upload = request.files.get("roster")
+    if upload is None:
+        return jsonify(error="Select a roster CSV"), 400
+    try:
+        source = io.StringIO(upload.read().decode("utf-8-sig"), newline="")
+        reader = csv.reader(source, strict=True)
+        if next(reader, None) != ["student_no", "first_name", "last_name"]:
+            raise ValueError("Use the columns student_no,first_name,last_name")
+        roster = {}
+        for row in reader:
+            if len(row) != 3:
+                raise ValueError("Each roster row needs three columns")
+            student, first, last = (field.strip() for field in row)
+            if (not valid_student_no(student) or not 1 <= len(first) <= 50
+                    or not 1 <= len(last) <= 50 or student in roster
+                    or not first.isprintable() or not last.isprintable()):
+                raise ValueError("Invalid or duplicate roster entry")
+            roster[student] = first, last
+        if not 1 <= len(roster) <= 1000:
+            raise ValueError("Import between 1 and 1000 students")
+    except (ValueError, csv.Error) as error:
+        return jsonify(error=str(error)), 400
+    codes = {student: secrets.token_hex(16) for student in roster}
+    with exam.lock:
+        if exam.exam_state in {"running", "paused"}:
+            return jsonify(error="Close the active exam before importing the next roster"), 409
+        tm.stage_roster((student, first, last, code_hash(codes[student]))
+                        for student, (first, last) in roster.items())
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("student_no", "access_code"))
+    writer.writerows(codes.items())
+    return Response(output.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="access-codes.csv"'})
 
 
 @admin_bp.post("/pause_exam")

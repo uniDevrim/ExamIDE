@@ -1,0 +1,16 @@
+services:
+  backend:
+    environment:
+      EXAMIDE_LAB_HTTPS: "0"
+      SECRET_KEY: smoke-only-examide-session-key-123456789
+      EXAMIDE_ADMIN_TOKEN: smoke-only-examide-admin-code
+      EXAMIDE_GRADER_TOKEN: smoke-only-examide-grader-token-123456789
+      EXAMIDE_RESEARCH_KEY: smoke-only-examide-research-key-123456789
+  runner:
+    environment:
+      EXAMIDE_GRADER_TOKEN: smoke-only-examide-grader-token-123456789
+  nginx:
+    ports: !override
+      - "127.0.0.1:5083:80"
+    volumes: !override
+      - ./tests/nginx-http.conf:/etc/nginx/listen.conf:ro

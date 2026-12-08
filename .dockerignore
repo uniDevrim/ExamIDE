@@ -1,6 +1,9 @@
 .git
 .env
 **/.env
+nginx/tls
+**/*.pem
+**/*.key
 .idea
 .vscode
 .npm-cache
@@ -14,4 +17,5 @@ to-do.txt
 grader/history
 grader/submissions
 grader/test_cases
+grader/temp_submissions
 grader/timemachine.db*

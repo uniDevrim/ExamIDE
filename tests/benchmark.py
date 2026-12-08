@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import requests
 
-from live_smoke import FUNCTION, admin_session, check, load_exam, student_session
+from live_smoke import FUNCTION, admin_session, check, load_exam, stage_roster, student_session
 
 
 def parallel(clients, operation):
@@ -39,6 +39,15 @@ def system_counters():
     return sum(values), sum(values[3:5]), (counters["MemTotal"] - counters["MemAvailable"]) / 1024
 
 
+def connect_students(base, codes, limited=True):
+    clients = []
+    for student, code in codes.items():
+        clients.append((student, student_session(base, student, code)))
+        if limited:
+            time.sleep(0.22)
+    return clients
+
+
 def performance(args):
     base = args.base.rstrip("/")
     admin = admin_session(base, os.environ["EXAMIDE_ADMIN_TOKEN"])
@@ -48,9 +57,11 @@ def performance(args):
     exam_id = "perf_" + uuid4().hex
     exam = load_exam(args.language, exam_id)
     exam["time"] = 240
+    ids = ["perf" + uuid4().hex[:12] for _ in range(args.clients)]
+    codes = stage_roster(base, admin, ids)
     check(admin.post(base + "/api/admin/start_exam", json={"exam_data": exam}, timeout=10))
     try:
-        students = [student_session(base, "perf" + uuid4().hex[:12]) for _ in range(args.clients)]
+        students = [session for _, session in connect_students(base, codes, args.rate_limit == "on")]
 
         def sample(student):
             start = time.perf_counter()
@@ -69,7 +80,7 @@ def performance(args):
         with args.output.open("w", encoding="utf-8", newline="") as output:
             writer = csv.writer(output)
             writer.writerow(("host", "strategy", "language", "clients", "repeat", "client",
-                             "latency_ms", "status", "host_cpu_pct", "host_used_mib"))
+                             "latency_ms", "status", "host_cpu_pct", "host_used_mib", "rate_limit"))
             for run in range(-args.warmups, args.repeats):
                 before = system_counters()
                 samples = parallel(students, sample)
@@ -82,7 +93,7 @@ def performance(args):
                     memory = round(after[2], 2)
                 writer.writerows(
                     (platform.node(), args.strategy, args.language, args.clients, run + 1, index + 1,
-                     duration, status, cpu, memory)
+                     duration, status, cpu, memory, args.rate_limit)
                     for index, (duration, status) in enumerate(samples)
                 )
                 output.flush()
@@ -91,6 +102,8 @@ def performance(args):
                     p95 = statistics.quantiles(valid, n=20, method="inclusive")[-1] if len(valid) > 1 else valid[0]
                     print(f"{run + 1}: median {statistics.median(valid):.1f}ms, P95 {p95:.1f}ms, "
                           f"{len(samples) - len(valid)} errors", flush=True)
+                else:
+                    print(f"{run + 1}: {len(samples)} errors, no successful requests", flush=True)
     finally:
         check(admin.post(base + "/api/admin/end_exam", timeout=10))
 
@@ -100,9 +113,10 @@ def checkpoint(args):
     admin = admin_session(base, os.environ["EXAMIDE_ADMIN_TOKEN"])
     mode = check(admin.get(base + "/api/admin/exam/status", timeout=10)).json()["sqlite_sync"]
     exam_id = "recovery_" + uuid4().hex
-    check(admin.post(base + "/api/admin/start_exam", json={"exam_data": load_exam("python", exam_id)}, timeout=10))
     students = [("ss" + uuid4().hex[:10]) for _ in range(args.clients)]
-    clients = [(name, student_session(base, name)) for name in students]
+    codes = stage_roster(base, admin, students)
+    check(admin.post(base + "/api/admin/start_exam", json={"exam_data": load_exam("python", exam_id)}, timeout=10))
+    clients = connect_students(base, codes)
     acknowledged = {}
     history = {}
 
@@ -127,7 +141,7 @@ def checkpoint(args):
                 acknowledged[name] = value
                 history.setdefault(name, {})[value["code"]] = value["ack_epoch"]
         args.output.write_text(json.dumps({
-            "exam_id": exam_id, "sqlite_sync": mode, "students": students,
+            "exam_id": exam_id, "sqlite_sync": mode, "students": students, "codes": codes,
             "acknowledged": acknowledged, "history": history,
         }), encoding="utf-8")
         if round_number < args.rounds:
@@ -143,8 +157,7 @@ def recover(args):
     valid_sessions = 0
     lost_seconds = []
     unmatched_snapshots = 0
-    for name in data["students"]:
-        student = student_session(base, name)
+    for name, student in connect_students(base, data["codes"]):
         exam = check(student.get(base + "/api/client/exam/status", timeout=10)).json()
         if exam["exam"].get("exam_id") == data["exam_id"] and exam["state"] in {"running", "paused", "ended"}:
             valid_sessions += 1
@@ -182,6 +195,7 @@ if __name__ == "__main__":
     perf.add_argument("--warmups", type=int, default=3)
     perf.add_argument("--repeats", type=int, default=30)
     perf.add_argument("--output", type=Path, required=True)
+    perf.add_argument("--rate-limit", choices=("on", "off"), default="on")
     seed = sub.add_parser("checkpoint")
     seed.add_argument("base")
     seed.add_argument("--clients", type=int, default=60)

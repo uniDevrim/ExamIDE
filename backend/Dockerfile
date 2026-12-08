@@ -5,7 +5,15 @@ RUN npm ci --ignore-scripts
 COPY frontend-assets/build.mjs ./
 RUN npm run build -- /vendor
 
-FROM python:3.12-slim-bookworm
+FROM nginx:stable-alpine AS nginx
+COPY nginx/nginx.conf /etc/nginx/nginx.conf
+COPY nginx/routes.conf nginx/rate-limit.conf nginx/listen.conf /etc/nginx/
+COPY --from=frontend /vendor /srv/examide/vendor
+COPY frontend_client/app.js frontend_client/style.css /srv/examide/
+COPY frontend_admin/admin.css /srv/examide/static_admin/
+COPY frontend_admin/js /srv/examide/static_admin/js
+
+FROM python:3.12-slim-bookworm AS backend
 
 WORKDIR /app
 
@@ -17,7 +25,7 @@ COPY --from=frontend /vendor ./frontend_client/vendor
 RUN groupadd --gid 10001 examide && useradd --uid 10001 --gid 10001 --no-create-home examide \
     && chown examide:examide /app/grader
 
-ENV PYTHONPATH=/app
+ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1
 
 USER examide
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--worker-class", "gthread", "--workers", "1", "--threads", "32", "run:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--worker-class", "gthread", "--workers", "1", "--threads", "64", "run:app"]

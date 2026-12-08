@@ -8,6 +8,7 @@ frontend_client/config.js
 Thumbs.db
 to-do.txt
 .env
+nginx/tls/
 .vscode/
 grader/submissions/
 grader/test_cases/

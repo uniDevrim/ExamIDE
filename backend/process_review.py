@@ -66,7 +66,7 @@ def csv_bytes(rows):
 def progsnap_export(exam_id, secret):
     output = io.BytesIO()
     metadata = [
-        ("Property", "Value"), ("Version", "5"), ("IsEventOrderingConsistent", "true"),
+        ("Property", "Value"), ("Version", "8"), ("IsEventOrderingConsistent", "true"),
         ("EventOrderScope", "Restricted"), ("EventOrderScopeColumns", "SubjectID"),
         ("CodeStateRepresentation", "Directory"),
         ("X-EventTypes", "X-RunRequest and X-TestRequest are pre-execution snapshots. "
@@ -74,11 +74,16 @@ def progsnap_export(exam_id, secret):
          "are browser focus transitions. X-copy, X-cut and X-paste are clipboard attempts."),
     ]
     rows = [("EventID", "SubjectID", "EventType", "ToolInstances", "CodeStateID",
-             "ServerTimestamp", "Order", "ProblemID", "ResourceID", "EditType", "EditTrigger")]
+             "ServerTimestamp", "Order", "ProblemID", "ResourceID", "CodeStateSection",
+             "EditType", "EventInitiator")]
     snapshot_events = {"submit": "X-SubmissionSnapshot", "run": "X-RunRequest", "test": "X-TestRequest"}
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        state_ids = {"empty"}
+        archive.writestr("CodeStates/empty/", "")
         for student in tm.participants(exam_id, consenting_only=True):
             subject = pseudonym(secret, exam_id, student)
+            current_files = {}
+            state_id = "empty"
             for sequence, record in enumerate(tm.process_history(exam_id, student), start=1):
                 event_id = str(len(rows))
                 code = record.get("code")
@@ -86,6 +91,7 @@ def progsnap_export(exam_id, secret):
                 event_type = snapshot_events.get(kind, "File.Edit")
                 question_id = record.get("question_id")
                 resource_id = None
+                section = None
                 if code is None:
                     if kind == "reference":
                         event_type = "Resource.View"
@@ -94,9 +100,16 @@ def progsnap_export(exam_id, secret):
                         event_type = "X-" + kind
                 else:
                     extension = {"python": "py", "cpp": "cpp", "csharp": "cs"}.get(record.get("language"), "txt")
-                    archive.writestr(f"CodeStates/{event_id}/submission.{extension}", code)
-                rows.append((event_id, subject, event_type, "ExamIDE", event_id if code is not None else "",
-                             record["timestamp"], sequence, question_id, resource_id,
+                    section = f"{question_id}.{extension}"
+                    current_files[section] = code
+                    digest = hashlib.sha256(csv_bytes(sorted(current_files.items()))).hexdigest()
+                    state_id = digest
+                    if state_id not in state_ids:
+                        for filename, contents in current_files.items():
+                            archive.writestr(f"CodeStates/{state_id}/{filename}", contents)
+                        state_ids.add(state_id)
+                rows.append((event_id, subject, event_type, "ExamIDE", state_id,
+                             record["timestamp"], sequence, question_id, resource_id, section,
                              "GenericEdit" if event_type == "File.Edit" else None,
                              "ToolTimedEvent" if event_type == "File.Edit" else None))
         archive.writestr("DatasetMetadata.csv", csv_bytes(metadata))
