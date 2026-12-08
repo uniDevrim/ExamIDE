@@ -35,3 +35,14 @@ This plan maps the research proposal to the existing Flask, Nginx, SQLite and Do
 - Run automated backend checks, JavaScript syntax checks and a Docker-based smoke test when an engine is available.
 - Exercise login, start/pause/resume, public preview, save/restore, submission, instructor playback and research export with synthetic identities.
 - Preserve local work outside this implementation. Commit the plan first and implementation changes to the proposal branch. Record which checks ran and which require the Linux lab.
+
+## Verification on this branch
+
+- Ten automated backend tests cover authorization, exam transitions, recovery, draft ordering, variants, grading boundaries, review signals and the consent-scoped archive.
+- Docker Desktop integration tests completed Python, C++ and C# exams using function and standard-input questions. They exercised public previews, private grading, pause/resume, history, local frontend assets and research export. The Python test also exercised the 1 MiB output limit.
+- Docker inspection confirmed both memory profiles, the network-disabled non-root runtime, a read-only root, the PID/CPU limits and the absence of privileged mode on the socket proxy.
+- Headless Chromium loaded the instructor dashboard, student login and Monaco editor, ran a Python preview, and restored the answer after reload with all external browser requests blocked.
+- A process-stop smoke test recovered six out of six acknowledged drafts in each of SQLite FULL and NORMAL mode. This check used synthetic data and one stop per mode.
+- One ten-client Python warm-batch smoke round returned zero errors. Its median was 1.33 s and its P95 was 2.03 s on Docker Desktop. It is outside the proposed 60-client native Linux performance experiment.
+- The 40-scenario synthetic review check produced validation precision 0.89, recall 0.80 and F1 0.84. Real pilot results require institutional approval and participation.
+- The full native Linux speed and sandbox assessments, VM power-cut experiments, institutional approvals and real-student pilot remain open.
