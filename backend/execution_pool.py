@@ -233,9 +233,7 @@ class ExamManager:
                 "resources": {key: item["title"] for key, item in exam.get("resources", {}).items()},
                 "research_opt_in": research,
                 "research_consent": bool(research and student and tm.has_consent(self.exam_id, student)),
-                "submitted": student in self.students and bool(
-                    tm.grade_result(self.exam_id, student) is not None
-                ),
+                "submitted": student is not None and tm.grade_result(self.exam_id, student) is not None,
             }
 
     def grade_work(self, student, answers):

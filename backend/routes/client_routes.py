@@ -23,8 +23,13 @@ def student_id():
 
 @client_bp.before_request
 def check_student():
-    if not student_id() and not session.get("is_admin"):
-        return jsonify(error="Unauthorized"), 401
+    if not session.get("is_admin"):
+        student = student_id()
+        with exam.lock:
+            known = student in exam.students
+        if not known:
+            session.clear()
+            return jsonify(error="Student login required"), 401
     if request.method == "POST" and not isinstance(request.get_json(silent=True), dict):
         return jsonify(error="A JSON object is required"), 400
 

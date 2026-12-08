@@ -329,6 +329,23 @@ class ExamFlow(unittest.TestCase):
         self.assertEqual(self.admin_post("end_exam").status_code, 200)
         self.assertEqual(self.admin_post("timemachine/full_reset").json, {"status": "full_reset"})
 
+    def test_full_reset_requires_fresh_login_before_the_next_sitting(self):
+        self.start()
+        self.assertEqual(self.admin_post("end_exam").status_code, 200)
+        self.assertEqual(self.admin_post("timemachine/full_reset").status_code, 200)
+        second = {**EXAM, "exam_id": "after_reset"}
+        self.assertEqual(self.admin_post("start_exam", {"exam_data": second, "language": "python"}).status_code, 200)
+        payload = {"exam_id": "after_reset", "questions": [{"question_id": "q1", "code": "answer"}]}
+        self.assertEqual(self.student.post("/api/client/submit", json=payload).status_code, 401)
+        self.assertEqual(self.student.get("/api/client/exam/status").status_code, 401)
+        self.assertIsNone(tm.grade_result("after_reset", "12345"))
+        self.assertEqual(self.student.post("/login", data={
+            "ogrenci_no": "12345", "ad": "Synthetic", "soyad": "Student", "bolum": "CS", "sinif": "1",
+        }).status_code, 302)
+        self.assertIn("12345", self.admin.get("/api/admin/students").json)
+        self.assertEqual(self.student.post("/api/client/submit", json=payload).status_code, 202)
+        self.assertTrue(self.student.get("/api/client/exam/status").json["submitted"])
+
     def test_delayed_preview_does_not_replace_newer_saved_code(self):
         self.start()
         self.save({"q1": "newer edit"})
