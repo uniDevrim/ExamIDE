@@ -2,7 +2,20 @@ let currentQuestion = 0;
 let currentLanguage = 'python';
 let userCode = {};  // { questionId_lang: code }
 const questions = []; // Sorular API'den yüklenecek
-let currentExamId = 'exam_001';
+let currentExamId = null;
+let submitted = false;
+let hydrated = false;
+let restoring = false;
+let writes = Promise.resolve();
+const savedAnswers = new Map();
+
+function postJson(path, payload) {
+    return fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+}
 
 let examTimeSeconds = 90 * 60; // 90 minutes
 let timerInterval = null;
@@ -51,14 +64,42 @@ document.addEventListener('DOMContentLoaded', () => {
     // Başlatıcı: önce polling ile soru verisi gelsin
     startStatusPolling();
 
-    // Kopyalama, kesme ve yapıştırma işlemlerini engelle
-    const preventAction = (e, msg) => {
-        e.preventDefault();
-        showToast(msg, 'error');
+    let away = document.hidden || !document.hasFocus();
+    const trackFocus = () => {
+        const nowAway = document.hidden || !document.hasFocus();
+        if (nowAway === away) return;
+        away = nowAway;
+        reportProcessEvent(away ? 'focus_lost' : 'focus_returned');
     };
-    document.addEventListener('copy', (e) => preventAction(e, '⚠️ Kopyalama engellenmiştir!'));
-    document.addEventListener('cut', (e) => preventAction(e, '⚠️ Kesme engellenmiştir!'));
-    document.addEventListener('paste', (e) => preventAction(e, '⚠️ Yapıştırma engellenmiştir!'));
+    document.addEventListener('visibilitychange', trackFocus);
+    window.addEventListener('blur', trackFocus);
+    window.addEventListener('focus', trackFocus);
+    const editor = document.getElementById('monacoEditorContainer');
+    for (const action of ['copy', 'cut', 'paste']) {
+        editor.addEventListener(action, e => {
+            if (!canEdit()) return;
+            e.preventDefault();
+            showToast('Sınav sırasında pano kullanımı engellenmiştir.', 'error');
+            reportProcessEvent(action);
+        }, true);
+    }
+
+    const consent = document.getElementById('researchConsent');
+    consent.addEventListener('change', async () => {
+        consent.disabled = true;
+        try {
+            const response = await postJson('/api/client/research_consent', {
+                exam_id: currentExamId, consent: consent.checked
+            });
+            if (!response.ok) throw new Error('Kaydedilemedi');
+            showToast('Araştırma tercihiniz kaydedildi.', 'success');
+        } catch {
+            consent.checked = !consent.checked;
+            showToast('Araştırma tercihi kaydedilemedi.', 'error');
+        } finally {
+            consent.disabled = false;
+        }
+    });
 });
 
 // ========================================
@@ -73,6 +114,7 @@ function initMonacoEditor() {
 
         monacoEditor = monaco.editor.create(document.getElementById('monacoEditorContainer'), {
             value: startCode,
+            readOnly: !canEdit(),
             language: monacoLanguageMap[currentLanguage],
             theme: currentTheme === 'dark' ? 'vs-dark' : 'vs',
             fontSize: 14,
@@ -103,7 +145,7 @@ function initMonacoEditor() {
 
         // Sadece sorular yüklüyse ilk soruyu göster (aksi halde _loadQuestionsFromApi halledecek)
         if (q) {
-            loadQuestion(0);
+            loadQuestion(currentQuestion);
         }
     });
 }
@@ -146,8 +188,8 @@ function initializeTabs() {
         const tab = document.createElement('button');
         tab.className = 'question-tab' + (index === 0 ? ' active' : '');
         tab.id = `tab-${index}`;
-        tab.innerHTML = `${q.id}`;
-        tab.title = `Soru ${q.id}: ${q.title}`;
+        tab.textContent = String(index + 1);
+        tab.title = `Soru ${index + 1}: ${q.title}`;
         tab.addEventListener('click', () => switchToQuestion(index));
         tabsContainer.appendChild(tab);
     });
@@ -179,7 +221,7 @@ function loadQuestion(index) {
 
     // Header
     document.getElementById('questionTitle').innerHTML = `
-        <span class="question-number">Soru ${q.id}</span>
+        <span class="question-number">Soru ${index + 1}</span>
         ${q.title}
         <span class="difficulty-badge difficulty-${q.difficulty}">
             ${q.difficulty === 'easy' ? 'Kolay' : q.difficulty === 'medium' ? 'Orta' : 'Zor'}
@@ -263,7 +305,7 @@ function loadQuestion(index) {
 function loadCodeForCurrentQuestion() {
     const q = questions[currentQuestion];
     const key = `${q.id}_${currentLanguage}`;
-    const code = userCode[key] || q.starterCode[currentLanguage] || '';
+    const code = userCode[key] ?? q.starterCode[currentLanguage] ?? '';
 
     if (monacoEditor) {
         // Set the language model
@@ -277,6 +319,7 @@ function loadCodeForCurrentQuestion() {
 
 function saveCurrentCode() {
     const q = questions[currentQuestion];
+    if (!q || !hydrated) return;
     const key = `${q.id}_${currentLanguage}`;
     if (monacoEditor) {
         userCode[key] = monacoEditor.getValue();
@@ -331,19 +374,18 @@ function setupResizer() {
 // ========================================
 // Timer
 // ========================================
-let _examTimerStarted = false; // ilk başlatıştı mı?
 
 function startTimer() {
     if (timerInterval) clearInterval(timerInterval); // öncekini temizle
     updateTimerDisplay();
     timerInterval = setInterval(() => {
-        examTimeSeconds--;
+        examTimeSeconds = Math.max(0, examTimeSeconds - 1);
         updateTimerDisplay();
 
         if (examTimeSeconds <= 0) {
             clearInterval(timerInterval);
             timerInterval = null;
-            finishExam(true);
+            doPoll();
         }
     }, 1000);
 }
@@ -385,7 +427,7 @@ function testCode(event) {
     if (event) event.preventDefault();
 
     const q = questions[currentQuestion];
-    if (!q) return;
+    if (!q || !monacoEditor || !canEdit()) return;
 
     const code = monacoEditor.getValue();
     const language = currentLanguage || document.getElementById('languageSelect').value.toLowerCase();
@@ -408,15 +450,18 @@ function testCode(event) {
     }
 
     // Açık olan test senaryolarını backend /api/client/test endpoint'inde çalıştır
-    fetch('/api/client/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            code: code,
-            language: language,
-            question_id: q.id.toString()
-        })
-    })
+    const examId = currentExamId;
+    const snapshot = { exam_id: examId, code, question_id: 'q' + q.id };
+    const save = writes.then(async () => {
+        const response = await postJson('/api/client/save_code', snapshot);
+        if (response.ok && examId === currentExamId) savedAnswers.set(q.id, code);
+        return response.ok;
+    });
+    writes = save.catch(() => {});
+    const request = save.then(alreadySaved => postJson('/api/client/test', {
+        ...snapshot, language, already_saved: alreadySaved
+    }));
+    request
     .then(res => {
         if (!res.ok) {
             return res.json().then(err => { throw new Error(err.error || "Sunucu hatası"); });
@@ -424,12 +469,12 @@ function testCode(event) {
         return res.json();
     })
     .then(data => {
-        renderTestResults(data);
+        if (currentExamId === examId && questions[currentQuestion] === q) renderTestResults(data);
     })
     .catch(err => {
         outputElement.innerHTML = `
             <div style="color:var(--accent-danger, #ef4444); padding: 8px;">
-                <i class="bi bi-exclamation-octagon-fill"></i> <strong>Hata:</strong> ${err.message}
+                <i class="bi bi-exclamation-octagon-fill"></i> <strong>Hata:</strong> ${escapeHtml(err.message)}
             </div>
         `;
     })
@@ -502,13 +547,14 @@ function renderTestResults(data) {
             else badgeText = r.error_type || 'Hata';
         }
 
-        const hasStdout = r.stdout && r.stdout.toString().trim().length > 0;
+        const stdout = String(r.stdout ?? '').trim();
+        const hasStdout = stdout.length > 0;
         const stdoutBlock = hasStdout ? `
             <div class="test-stdout-box">
                 <div class="test-stdout-header">
                     <i class="bi bi-terminal"></i> Konsol Çıktısı (stdout / print)
                 </div>
-                <pre class="test-stdout-content">${escapeHtml(r.stdout.trim())}</pre>
+                <pre class="test-stdout-content">${escapeHtml(stdout)}</pre>
             </div>
         ` : '';
 
@@ -519,7 +565,7 @@ function renderTestResults(data) {
                         <i class="bi ${icon}"></i> Test ${idx + 1}
                     </span>
                     <span style="font-size: 0.75rem; padding: 2px 8px; border-radius: 4px; background: ${badgeBg}; color: ${color}; font-weight: 500;">
-                        ${badgeText}
+                        ${escapeHtml(badgeText)}
                     </span>
                 </div>
                 <div style="font-family: monospace; font-size: 0.82rem; line-height: 1.5;">
@@ -587,12 +633,11 @@ function updateProgressDots() {
 function showFinishModal() {
     const summaryEl = document.getElementById('examSummary');
     
-    let summaryHTML = '<div style="margin-bottom: 15px; color: var(--text-secondary);">Cevaplarınız kaydedildi. Sınavı bitirmek istediğinize emin misiniz?</div>';
-    questions.forEach(q => {
+    let summaryHTML = '<div style="margin-bottom: 15px; color: var(--text-secondary);">Sınavı bitirdiğinizde cevaplarınız değerlendirmeye gönderilir.</div>';
+    questions.forEach((q, index) => {
         summaryHTML += `
             <div class="exam-summary-item">
-                <span class="label">Soru ${q.id}: ${q.title}</span>
-                <span class="value success">Kaydedildi</span>
+                <span class="label">Soru ${index + 1}: ${escapeHtml(q.title)}</span>
             </div>
         `;
     });
@@ -603,127 +648,34 @@ function showFinishModal() {
     modal.show();
 }
 
-function confirmFinishExam() {
-    const modal = bootstrap.Modal.getInstance(document.getElementById('finishModal'));
-    modal.hide();
-
+async function confirmFinishExam() {
+    if (!canEdit()) return;
+    bootstrap.Modal.getInstance(document.getElementById('finishModal')).hide();
     saveCurrentCode();
-
-    // Build all questions payload
-    const questionsPayload = questions.map(q => ({
-        question_id: `q${q.id}`,
-        code: userCode[`${q.id}_${currentLanguage}`] || q.starterCode[currentLanguage] || ''
-    }));
-
-    showToast('⏳ Sınav gönderiliyor...', 'info');
-
-    fetch('/api/client/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            exam_id: currentExamId,
-            student_id: STUDENT_ID,
-            language: currentLanguage,
-            questions: questionsPayload
-        })
-    })
-        .then(r => r.json())
-        .then(data => {
-            if (data.message === 'Submitted successfully') {
-                const passed = data.passed_tests !== undefined ? data.passed_tests : 0;
-                const total = data.total_tests !== undefined ? data.total_tests : 0;
-                showToast(`✅ Sınavınız gönderildi — ${passed}/${total} test başarılı!`, 'success');
-                finishExam(false);
-            } else if (data.error === 'Already submitted') {
-                showToast('⚠️ Bu sınav zaten gönderilmiş.', 'error');
-            } else {
-                showToast('❌ Hata: ' + (data.error || 'Bilinmeyen hata'), 'error');
-            }
-        })
-        .catch(() => {
-            showToast('❌ Sunucuya bağlanılamadı.', 'error');
-        });
-}
-
-function finishExam(timeUp) {
-    clearInterval(timerInterval);
-    saveCurrentCode();
-
-    // Disable Monaco
-    if (monacoEditor) {
-        monacoEditor.updateOptions({ readOnly: true });
-    }
-
-    document.querySelectorAll('.question-tab').forEach(t => t.style.pointerEvents = 'none');
-    document.querySelector('.btn-finish-exam').disabled = true;
-
-    if (timeUp) {
-        showToast('⏰ Süre doldu! Cevaplarınız otomatik olarak gönderiliyor...', 'info');
-        // Auto-submit when time is up
-        _autoSubmitOnTimeUp();
-    } else {
-        showToast('✅ Sınav başarıyla tamamlandı!', 'success');
-    }
-
-    _showFinishedOverlay();
-}
-
-function _autoSubmitOnTimeUp() {
-    const questionsPayload = questions.map(q => ({
-        question_id: `q${q.id}`,
-        code: userCode[`${q.id}_${currentLanguage}`] || q.starterCode[currentLanguage] || ''
-    }));
-
-    fetch('/api/client/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            exam_id: currentExamId,
-            student_id: STUDENT_ID,
-            language: currentLanguage,
-            questions: questionsPayload
-        })
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.message === 'Submitted successfully') {
-            showToast('✅ Süre doldu — cevaplarınız gönderildi.', 'success');
-        } else if (data.error === 'Already submitted') {
-            // Zaten gönderilmiş, sorun yok
-        } else {
-            showToast('⚠️ Otomatik gönderim hatası: ' + (data.error || ''), 'error');
-        }
-    })
-    .catch(() => {
-        showToast('⚠️ Sunucuya bağlanılamadı, kodlarınız TimeMachine ile korunmaktadır.', 'error');
+    const examId = currentExamId;
+    const answers = questions.flatMap(q => {
+        const code = userCode[q.id + '_' + currentLanguage];
+        return code === undefined ? [] : [{ question_id: 'q' + q.id, code }];
     });
+    const button = document.querySelector('.btn-finish-exam');
+    button.disabled = true;
+    try {
+        await writes;
+        const response = await postJson('/api/client/submit', { exam_id: examId, questions: answers });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Teslim başarısız.');
+        if (examId === currentExamId) {
+            submitted = true;
+            updateExamControls();
+            document.getElementById('overlayEnded').classList.add('active');
+            showToast('Cevaplarınız teslim edildi.', 'success');
+        }
+    } catch (error) {
+        button.disabled = !canEdit();
+        showToast(error.message, 'error');
+    }
 }
 
-function _showFinishedOverlay() {
-    setTimeout(() => {
-        const overlay = document.createElement('div');
-        overlay.style.cssText = `
-            position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0,0,0,0.85); display: flex; align-items: center;
-            justify-content: center; z-index: 9999; backdrop-filter: blur(8px);
-        `;
-        overlay.innerHTML = `
-            <div style="text-align: center; color: white;">
-                <div style="font-size: 4rem; margin-bottom: 16px;">📝</div>
-                <h2 style="font-size: 1.8rem; margin-bottom: 8px;">Sınav Tamamlandı</h2>
-                <p style="color: #a1a1aa; margin-bottom: 24px;">Cevaplarınız başarıyla sisteme gönderildi.</p>
-                <div style="margin-top: 16px; color: #71717a; font-size: 0.85rem;">
-                    Çıkış yapabilirsiniz.
-                </div>
-            </div>
-        `;
-        document.body.appendChild(overlay);
-    }, 500);
-}
-
-// ========================================
-// Toast Notifications
-// ========================================
 function showToast(message, type = 'info') {
     const container = document.getElementById('toastContainer');
     const toast = document.createElement('div');
@@ -735,7 +687,7 @@ function showToast(message, type = 'info') {
 
     toast.innerHTML = `
         <i class="bi bi-${icon}" style="font-size: 1.1rem; color: var(--accent-${type === 'error' ? 'danger' : type === 'success' ? 'success' : 'primary'});"></i>
-        <span style="font-size: 0.85rem; color: var(--text-primary);">${message}</span>
+        <span style="font-size: 0.85rem; color: var(--text-primary);">${escapeHtml(message)}</span>
     `;
 
     container.appendChild(toast);
@@ -747,145 +699,117 @@ function showToast(message, type = 'info') {
 }
 
 let _lastExamState = null;   // önceki state (ilk yüklemeyi tetiklemek için)
-let _questionsLoaded = false;  // sorular bir kez yüklenince false'a dönmesin
-let _pollingInterval = null;
+let pollPending = false;
+let processEvents = Promise.resolve();
 
-/**
- * Her 3 saniyede bir /api/client/exam/status'a istek atar.
- * State değiştikçe UI'yi günceller.
-*/
+function canEdit() {
+    return _lastExamState === 'running' && hydrated && !submitted && examTimeSeconds > 0;
+}
+
+function reportProcessEvent(kind) {
+    if (!canEdit()) return;
+    const question = questions[currentQuestion];
+    const payload = { exam_id: currentExamId, question_id: question && 'q' + question.id, kind };
+    processEvents = processEvents.then(() => postJson('/api/client/process_event', payload)).catch(() => {});
+}
 
 function startStatusPolling() {
-    doPoll();                           // hemen ilk istek
-    _pollingInterval = setInterval(doPoll, 3000);
+    doPoll();
+    setInterval(doPoll, 3000);
 }
 
 async function doPoll() {
+    if (pollPending) return;
+    pollPending = true;
     try {
-        const res = await fetch('/api/client/exam/status');
+        const question = questions[currentQuestion];
+        const query = question ? '?' + new URLSearchParams({
+            exam_id: currentExamId, question_id: 'q' + question.id
+        }) : '';
+        const res = await fetch('/api/client/exam/status' + query);
         if (res.status === 401) {
             window.location.href = '/login';
             return;
         }
-        if (!res.ok) return;
-        const status = await res.json();
-        handleExamStatus(status);
-    } catch (e) {
-        // ağ hatası — sessizce geç
+        if (res.ok) handleExamStatus(await res.json());
+    } catch {
+        // Retry on the next status poll.
+    } finally {
+        pollPending = false;
     }
 }
 
-/**
- * API yanıtını işler ve UI durumunu güncelller.
- * @param {Object} status - { state, exam, questions, started_at }
- */
 function handleExamStatus(status) {
-    const state = status.state;         // idle | running | paused | ended
     const examData = status.exam || {};
-    if (examData.exam_id) {
-        currentExamId = examData.exam_id;
+    const nextExamId = examData.exam_id || null;
+    if (nextExamId !== currentExamId) {
+        currentExamId = nextExamId;
+        hydrated = false;
+        restoring = false;
+        submitted = false;
+        userCode = {};
+        savedAnswers.clear();
+        questions.length = 0;
+        document.getElementById('researchConsent').checked = false;
     }
-    const questions_api = status.questions || {};
-
-    const stateChanged = (state !== _lastExamState);
-    _lastExamState = state;
-
-    // ─── Overlay kontrolü ───────────────────────────────────────────
-    const overlays = {
-        waiting: document.getElementById('overlayWaiting'),
-        paused: document.getElementById('overlayPaused'),
-        ended: document.getElementById('overlayEnded'),
-    };
-
-    // Tümünü kapat, sonra doğrusunu aç
-    Object.values(overlays).forEach(el => el && el.classList.remove('active'));
-
-    if (state === 'idle') {
-        overlays.waiting && overlays.waiting.classList.add('active');
-        _setEditorReadOnly(true);
-    } else if (state === 'paused') {
-        overlays.paused && overlays.paused.classList.add('active');
-        _setEditorReadOnly(true);
-    } else if (state === 'ended') {
-        overlays.ended && overlays.ended.classList.add('active');
-        _setEditorReadOnly(true);
-        clearInterval(_pollingInterval); // artık poll etmeye gerek yok
-        // Admin sınavı bitirdi — henüz gönderilmediyse otomatik gönder
-        if (stateChanged && _questionsLoaded) {
-            saveCurrentCode();
-            _autoSubmitOnTimeUp();
-        }
-    } else if (state === 'running') {
-        // Tüm overlay'ler kapatıldı, editörü aç
-        _setEditorReadOnly(false);
+    _lastExamState = status.state;
+    submitted = submitted || status.submitted;
+    if (status.remaining_seconds >= 0) examTimeSeconds = Math.ceil(status.remaining_seconds);
+    if (status.state === 'running' && !submitted && !questions.length && status.question_order.length) {
+        _loadQuestionsFromApi(status.questions, examData, status.question_order);
+    }
+    if (status.state === 'running' && !submitted && !hydrated && !restoring && questions.length) {
+        restoreCodesFromTimeMachine();
     }
 
-    // ─── Soruları yükle (yalnızca ilk kez, running durumunda) ────────
-    if (state === 'running' && !_questionsLoaded) {
-        const qKeys = Object.keys(questions_api);
-        if (qKeys.length > 0) {
-            _loadQuestionsFromApi(questions_api, examData);
-            _questionsLoaded = true;
-        }
+    document.getElementById('overlayWaiting').classList.toggle('active', status.state === 'idle');
+    document.getElementById('overlayPaused').classList.toggle('active', status.state === 'paused' && !submitted);
+    document.getElementById('overlayEnded').classList.toggle('active', status.state === 'ended' || submitted);
+    document.getElementById('researchConsentRow').hidden = !status.research_opt_in;
+    const consent = document.getElementById('researchConsent');
+    if (!consent.disabled) consent.checked = Boolean(status.research_consent);
+    const resources = document.getElementById('examResources');
+    if (status.state === 'running' && status.resources && !submitted) {
+        resources.replaceChildren(...Object.entries(status.resources).map(([id, title]) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'dropdown-item';
+            button.textContent = title;
+            button.onclick = () => showExamResource(id);
+            return button;
+        }));
+    } else {
+        resources.replaceChildren();
     }
+    resources.hidden = resources.childElementCount === 0;
+    updateExamControls();
 
-    // ─── Timer: API'dan gelen kalan süreyi kullan ───────────────────
-    const remainingSecs = (typeof status.remaining_seconds === 'number' && status.remaining_seconds >= 0)
-        ? Math.round(status.remaining_seconds)
-        : null;
-
-    if (state === 'idle') {
-        // Sınav başlamadı: JSON'daki tam süreyi göster, saydırma
-        if (remainingSecs === null && examData.time) {
-            examTimeSeconds = _parseTimeSecs(examData.time);
-        } else if (remainingSecs !== null) {
-            examTimeSeconds = remainingSecs;
-        }
-        if (!timerInterval) updateTimerDisplay();
-    }
-
-    if (state === 'running') {
-        // Her poll'da kalan süreyi senkronize et (sayfa yenileme de dahil)
-        if (remainingSecs !== null) {
-            examTimeSeconds = remainingSecs;
-        }
-        // Sayaç çalışmıyorsa başlat
-        if (!timerInterval) {
-            _examTimerStarted = true;
-            startTimer();
-        }
-    }
-
-    // paused olunca saydırmayı durdur, kalan süreyi ekranda dondur
-    if (state === 'paused') {
-        if (timerInterval) {
-            clearInterval(timerInterval);
-            timerInterval = null;
-        }
-        // Kalan süreyi doğru göster
-        if (remainingSecs !== null) {
-            examTimeSeconds = remainingSecs;
-            updateTimerDisplay();
-        }
-    }
-
-    if (state === 'ended' && timerInterval) {
+    if (status.state === 'running' && !submitted && examTimeSeconds > 0) {
+        if (!timerInterval) startTimer();
+    } else if (timerInterval) {
         clearInterval(timerInterval);
         timerInterval = null;
     }
+    updateTimerDisplay();
 }
 
-/** time alanını saniyeye çevirir. '90' => 5400, '01:30:00' => 5400 */
-function _parseTimeSecs(time) {
-    if (!time) return 0;
-    const s = String(time).trim();
-    if (s.includes(':')) {
-        const parts = s.split(':').map(Number);
-        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-        if (parts.length === 2) return parts[0] * 60 + parts[1];
+async function showExamResource(id) {
+    try {
+        const query = new URLSearchParams({ exam_id: currentExamId });
+        const response = await fetch('/api/client/resource/' + encodeURIComponent(id) + '?' + query);
+        if (!response.ok) throw new Error('Kaynak yüklenemedi.');
+        const resource = await response.json();
+        document.getElementById('examResourceTitle').textContent = resource.title;
+        document.getElementById('examResourceText').textContent = resource.text;
+        document.getElementById('examResourceDialog').showModal();
+    } catch (error) {
+        showToast(error.message, 'error');
     }
-    const n = parseInt(s, 10);
-    return isNaN(n) ? 0 : n * 60; // düzce sayı ise dakika kabul et
+}
+
+function updateExamControls() {
+    _setEditorReadOnly(!canEdit());
+    document.querySelector('.btn-finish-exam').disabled = !canEdit();
 }
 
 /** Editörü read-only veya yazılabilir yapar */
@@ -899,7 +823,7 @@ function _setEditorReadOnly(readonly) {
  * API'dan gelen soruları yerel `questions` dizisine çevirir
  * ve mevcut soru sistemini çalıştırır.
  */
-function _loadQuestionsFromApi(questionsObj, examData) {
+function _loadQuestionsFromApi(questionsObj, examData, order) {
     // Dil: API'dan gelen language alanı
     const lang = (examData.language || 'python').toLowerCase();
     if (['python', 'cpp', 'csharp'].includes(lang)) {
@@ -914,7 +838,7 @@ function _loadQuestionsFromApi(questionsObj, examData) {
 
     // soruları yeniden oluştur
     questions.length = 0;  // dizini temizle
-    Object.keys(questionsObj).forEach((key, idx) => {
+    order.forEach(key => {
         const q = questionsObj[key];
         const funcName = q.function_name || '';
         const parameters = q.parameters || [];
@@ -942,7 +866,7 @@ function _loadQuestionsFromApi(questionsObj, examData) {
         // Starter code: Eğer fonksiyon adı tanımlıysa generateStarterCode üret, yoksa eski şablon
         let pyStarter = funcName ? generateStarterCode('python', funcName, parameters, returnType) : '# Kodunuzu buraya yazın\n';
         let cppStarter = funcName ? generateStarterCode('cpp', funcName, parameters, returnType) : '#include <iostream>\nusing namespace std;\n\nint main() {\n    // Kodunuzu buraya yazın\n    return 0;\n}\n';
-        let csStarter = funcName ? generateStarterCode('csharp', funcName, parameters, returnType) : 'using System;\n\npublic class Solution {\n    // Kodunuzu buraya yazın\n}\n';
+        let csStarter = funcName ? generateStarterCode('csharp', funcName, parameters, returnType) : 'using System;\n\npublic class Program {\n    public static void Main() {\n        // Kodunuzu buraya yazın\n    }\n}\n';
 
         if (q['starter-code'] || q['starter_code']) {
             const sc = q['starter-code'] || q['starter_code'];
@@ -956,7 +880,7 @@ function _loadQuestionsFromApi(questionsObj, examData) {
         }
 
         questions.push({
-            id: parseInt(key, 10) || (idx + 1),
+            id: key,
             title: q.title || `Soru ${key}`,
             difficulty: 'medium',
             points: q.points || 0,
@@ -986,8 +910,6 @@ function _loadQuestionsFromApi(questionsObj, examData) {
     loadQuestion(0);
 
     // TimeMachine: sorular yüklendikten sonra öğrenci kodlarını restore et
-    restoreCodesFromTimeMachine();
-    // TimeMachine: autosave başlat
     startTimeMachineAutosave();
 }
 
@@ -998,69 +920,50 @@ function _loadQuestionsFromApi(questionsObj, examData) {
 
 let _autosaveInterval = null;
 
-/**
- * Her 10 saniyede bir aktif sorudaki kodu backend'e kaydeder.
- * trigger = 'autosave'
- */
 function startTimeMachineAutosave() {
-    if (_autosaveInterval) return; // zaten çalışıyor
+    if (_autosaveInterval) return;
     _autosaveInterval = setInterval(() => {
-        if (!monacoEditor) return;
-        const code = monacoEditor.getValue();
-        if (!code || !code.trim()) return;
-
-        const q = questions[currentQuestion];
-        if (!q) return;
-
-        const qId = `q${q.id}`;
-        const lang = currentLanguage;
-
-        fetch('/api/client/save_code', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                question_id: qId,
-                code: code,
-                language: lang
-            })
-        }).catch(() => {
-            // ağ hatasında sessizce geç, kullanıcıyı rahatsız etme
-        });
-    }, 10000); // 10 saniye
+        if (!monacoEditor || !canEdit()) return;
+        saveCurrentCode();
+        const examId = currentExamId;
+        writes = writes.then(async () => {
+            if (examId !== currentExamId || !canEdit()) return;
+            const answers = [];
+            for (const q of questions) {
+                const code = userCode[q.id + '_' + currentLanguage];
+                if (code !== undefined && savedAnswers.get(q.id) !== code) {
+                    answers.push({ question_id: 'q' + q.id, code });
+                }
+            }
+            if (!answers.length) return;
+            const response = await postJson('/api/client/save_code', { exam_id: examId, answers });
+            if (response.ok && examId === currentExamId) {
+                for (const answer of answers) savedAnswers.set(answer.question_id.slice(1), answer.code);
+            }
+        }).catch(() => {});
+    }, 10000);
 }
 
-/**
- * Backend'deki son kaydedilmiş kodları getirir ve userCode map'ini doldurur.
- * Sayfa yenilemesinden veya elektrik kesintisinden sonra editörü restore eder.
- */
 async function restoreCodesFromTimeMachine() {
+    const examId = currentExamId;
+    restoring = true;
     try {
-        const res = await fetch('/api/client/my_codes');
-        if (res.status === 401) {
-            window.location.href = '/login';
-            return;
-        }
+        const res = await fetch('/api/client/my_codes?' + new URLSearchParams({ exam_id: examId }));
         if (!res.ok) return;
-        const codesMap = await res.json(); // { "q1": { code, lang, saved_at }, ... }
-
-        let restoredCount = 0;
-        Object.entries(codesMap).forEach(([qId, snap]) => {
-            // qId = "q1" → numeric id = 1
-            const numId = parseInt(qId.replace('q', ''), 10);
-            const lang = snap.lang || currentLanguage;
-            const key = `${numId}_${lang}`;
-            userCode[key] = snap.code;
-            restoredCount++;
-        });
-
-        if (restoredCount > 0) {
-            // Aktif soruyu yeniden yükle (editoru restore edilmiş kodla aç)
-            loadCodeForCurrentQuestion();
-            showToast(`⏱️ ${restoredCount} sorudaki kodlar geri yüklendi`, 'info');
-            console.log('[TimeMachine] Restore tamamlandı:', restoredCount, 'soru');
+        const saved = await res.json();
+        if (examId !== currentExamId) return;
+        for (const [key, snapshot] of Object.entries(saved)) {
+            const id = key.slice(1);
+            userCode[id + '_' + (snapshot.lang || currentLanguage)] = snapshot.code;
+            savedAnswers.set(id, snapshot.code);
         }
-    } catch (e) {
-        console.warn('[TimeMachine] Restore hatası:', e);
+        hydrated = true;
+        loadCodeForCurrentQuestion();
+        updateExamControls();
+    } catch {
+        // Retry on the next status poll.
+    } finally {
+        if (examId === currentExamId) restoring = false;
     }
 }
 

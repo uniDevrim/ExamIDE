@@ -136,6 +136,14 @@
                     </button>
 
                     <ul class="dropdown-menu dropdown-menu-end user-dropdown-menu">
+                        <li id="researchConsentRow" hidden>
+                            <label class="dropdown-item-text">
+                                <input type="checkbox" id="researchConsent">
+                                Kod geçmişimin ve sınav olaylarımın araştırmada kullanılmasına izin veriyorum.
+                                Tercihim notumu etkilemez.
+                            </label>
+                        </li>
+                        <li id="examResources" hidden></li>
                         <li>
                             <div class="user-dropdown-header">
                                 <div class="user-dropdown-avatar">
@@ -292,6 +300,12 @@
          Exam Status Overlays (admin kontrolüne göre açılır)
          ================================================ -->
 
+    <dialog id="examResourceDialog" class="rounded border p-3">
+        <h2 class="h5" id="examResourceTitle"></h2>
+        <pre id="examResourceText" class="text-wrap"></pre>
+        <form method="dialog"><button class="btn btn-secondary">Kapat</button></form>
+    </dialog>
+
     <!-- WAITING: Sınav Henüz Başlamadı -->
     <div class="exam-overlay" id="overlayWaiting">
         <div class="overlay-icon-ring overlay-pulse-anim">
@@ -318,7 +332,7 @@
             <i class="bi bi-flag-fill"></i>
         </div>
         <div class="overlay-title">Sınav Sona Erdi</div>
-        <div class="overlay-sub">Sınav admin tarafından sonlandırıldı. Cevaplarınız kaydedilmiştir.</div>
+        <div class="overlay-sub">Kaydedilen cevaplar değerlendirmeye alınır.</div>
         <div class="overlay-badge"><i class="bi bi-check-circle-fill"></i> Sona Erdi</div>
     </div>
 
