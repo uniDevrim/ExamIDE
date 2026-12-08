@@ -1,9 +1,7 @@
 from flask import Blueprint, render_template, request, redirect, url_for, session, current_app, flash
 from datetime import datetime, timezone
 from ..execution_pool import pool_manager
-import time
 import secrets
-from collections import defaultdict
 
 auth_bp = Blueprint('auth', __name__)
 
@@ -14,7 +12,7 @@ def login():
     system_token = current_app.config.get('ADMIN_LOGIN_TOKEN')
     
     if incoming_token:
-        if incoming_token == system_token:
+        if system_token and secrets.compare_digest(incoming_token.encode(), system_token.encode()):
             session.clear()
             session.permanent = True
             session['is_admin'] = True
@@ -44,7 +42,7 @@ def login():
             flash("Lütfen tüm alanları doldurun.")
             return render_template('login.html'), 400
 
-        if not ogrenci_no.isalnum() or not (5 <= len(ogrenci_no) <= 20):
+        if not ogrenci_no.isascii() or not ogrenci_no.isalnum() or not (5 <= len(ogrenci_no) <= 20):
             flash("Geçersiz öğrenci numarası. 5-20 arası alfanümerik karakter olmalıdır.")
             return render_template('login.html'), 400
 

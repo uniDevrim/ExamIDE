@@ -247,30 +247,6 @@ def load_all_students() -> list[dict]:
 
 # ── code_snapshots ────────────────────────────────────────────────────────────
 
-def save_code_snapshot(student_no: str, question_id: str,
-                       code: str, lang,
-                       trigger: str = "autosave"):
-    """
-    Öğrencinin bir soruda yazdığı son kodu DB'ye kaydeder.
-    UNIQUE(student_no, question_id) → INSERT OR REPLACE ile daima tek satır.
-    """
-    now_str = datetime.now(timezone.utc).isoformat()
-    with _lock:
-        conn = _get_conn()
-        with conn:
-            conn.execute("""
-                INSERT INTO code_snapshots
-                    (student_no, question_id, code, lang, saved_at, trigger)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(student_no, question_id) DO UPDATE SET
-                    code     = excluded.code,
-                    lang     = excluded.lang,
-                    saved_at = excluded.saved_at,
-                    trigger  = excluded.trigger
-            """, (student_no, question_id, code, lang, now_str, trigger))
-        conn.close()
-
-
 def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True):
     timestamp = datetime.now(timezone.utc).isoformat()
     mirrored = []
@@ -524,10 +500,7 @@ def clear_history():
         os.makedirs(history_base, exist_ok=True)
 
 
-def append_history(exam_id, student_no, record, code=None):
-    if not isinstance(record, dict):
-        record = {"timestamp": datetime.now(timezone.utc).isoformat(),
-                  "question_id": str(record), "code": code}
+def append_history(exam_id, student_no, record):
     directory = os.path.join(os.path.dirname(DB_PATH), "history", exam_id)
     try:
         os.makedirs(directory, exist_ok=True)

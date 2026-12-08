@@ -46,12 +46,20 @@ def generate_python_driver(student_code: str, function_name: str) -> str:
     """
     Python için test runner driver kodu üretir.
     stdin'den JSON test senaryolarını okur, öğrenci fonksiyonunu çağırır ve
-    her testin sonucunu stdout'a JSON dizisi olarak yazar.
+    her testin sonucunu fd 3'e JSON dizisi olarak yazar.
     Öğrencinin print çıktılarını test bazında yakalar.
     """
     driver_template = f'''import sys
 import json
 import io
+import os
+
+__result_stream = os.fdopen(3, "w", encoding="utf-8", closefd=False)
+__nonce = os.environ["EXAMIDE_NONCE"]
+
+def __emit(rows):
+    __result_stream.write(__nonce + "\\n" + json.dumps(rows, ensure_ascii=False, allow_nan=False) + "\\n")
+    __result_stream.flush()
 
 __real_stdout = sys.stdout
 __real_stderr = sys.stderr
@@ -70,7 +78,7 @@ sys.stdout = __real_stdout
 def __run_driver():
     raw_input = sys.stdin.read()
     if not raw_input.strip():
-        __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n")
+        __emit([])
         return
 
     try:
@@ -83,7 +91,7 @@ def __run_driver():
             "message": f"Test verisi parse edilemedi: {{str(e)}}",
             "stdout": __module_stdout.getvalue()
         }}]
-        __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n" + json.dumps(err_res, ensure_ascii=False) + "\\n__EXAMIDE_JSON_END__\\n")
+        __emit(err_res)
         return
 
     results = []
@@ -97,7 +105,7 @@ def __run_driver():
                 "message": f"{function_name} fonksiyonu bulunamadı veya çağrılabilir değil.",
                 "stdout": __module_stdout.getvalue() if i == 0 else ""
             }})
-        __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n" + json.dumps(results, ensure_ascii=False) + "\\n__EXAMIDE_JSON_END__\\n")
+        __emit(results)
         return
 
     module_top_out = __module_stdout.getvalue()
@@ -130,7 +138,7 @@ def __run_driver():
         finally:
             sys.stdout = __real_stdout
 
-    __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n" + json.dumps(results, ensure_ascii=False) + "\\n__EXAMIDE_JSON_END__\\n")
+    __emit(results)
 
 if __name__ == "__main__":
     __run_driver()
@@ -196,6 +204,9 @@ def generate_cpp_driver(student_code: str, function_name: str, parameters: List[
 #include <string>
 #include <sstream>
 #include <exception>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -207,12 +218,16 @@ using json = nlohmann::json;
 int main() {{
     std::ios_base::sync_with_stdio(false);
     std::cin.tie(NULL);
+    const auto* nonce = std::getenv("EXAMIDE_NONCE");
+    auto emit = [nonce](const std::string& result) {{
+        dprintf(3, "%s\\n%s\\n", nonce, result.c_str());
+    }};
 
     json test_cases;
     try {{
         std::string raw_input((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         if (raw_input.empty()) {{
-            std::cout << "\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n";
+            emit("[]");
             return 0;
         }}
         test_cases = json::parse(raw_input);
@@ -220,7 +235,7 @@ int main() {{
         json err_arr = json::array({{
             {{ {{"index", 0}}, {{"status", "error"}}, {{"error_type", "input_parse"}}, {{"message", e.what()}}, {{"stdout", ""}} }}
         }});
-        std::cout << "\\n__EXAMIDE_JSON_START__\\n" << err_arr.dump() << "\\n__EXAMIDE_JSON_END__\\n";
+        emit(err_arr.dump());
         return 0;
     }}
 
@@ -255,7 +270,7 @@ int main() {{
         std::cout.rdbuf(old_buf);
     }}
 
-    std::cout << "\\n__EXAMIDE_JSON_START__\\n" << results.dump() << "\\n__EXAMIDE_JSON_END__\\n" << std::endl;
+    emit(results.dump());
     return 0;
 }}
 """
@@ -273,6 +288,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 // --- Öğrenci Kodu Başlangıcı ---
 {student_code}
@@ -283,10 +300,20 @@ public class DriverProgram
     public static void Main(string[] args)
     {{
         var realOut = Console.Out;
+        using var result = new StreamWriter(
+            new FileStream(new SafeFileHandle((IntPtr)3, ownsHandle: false), FileAccess.Write),
+            new UTF8Encoding(false));
+        var nonce = Environment.GetEnvironmentVariable("EXAMIDE_NONCE");
+        void Emit(string payload)
+        {{
+            result.WriteLine(nonce);
+            result.WriteLine(payload);
+            result.Flush();
+        }}
         string input = Console.In.ReadToEnd();
         if (string.IsNullOrWhiteSpace(input))
         {{
-            realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n");
+            Emit("[]");
             return;
         }}
 
@@ -296,7 +323,7 @@ public class DriverProgram
             var doc = JsonNode.Parse(input)?.AsArray();
             if (doc == null)
             {{
-                realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n");
+                Emit("[]");
                 return;
             }}
 
@@ -314,7 +341,7 @@ public class DriverProgram
                         {{ "stdout", "" }}
                     }});
                 }}
-                realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n" + JsonSerializer.Serialize(results) + "\\n__EXAMIDE_JSON_END__\\n");
+                Emit(JsonSerializer.Serialize(results));
                 return;
             }}
 
@@ -391,7 +418,7 @@ public class DriverProgram
             Console.SetOut(realOut);
         }}
 
-        realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n" + JsonSerializer.Serialize(results) + "\\n__EXAMIDE_JSON_END__\\n");
+        Emit(JsonSerializer.Serialize(results));
     }}
 }}
 """
