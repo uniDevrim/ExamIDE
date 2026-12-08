@@ -104,7 +104,7 @@ class ExamFlow(unittest.TestCase):
         exam, student = EXAM["exam_id"], "12345"
         work = pool_manager.grade_work(student, {"q1": "student draft"})
         work["questions"]["1"] = {**work["questions"]["1"], "parameters": {"n": "int"}}
-        tm.enqueue_grade(exam, student, work)
+        tm.save_submission(exam, student, work)
         with patch.object(pool_manager.sandbox, "grade") as grade:
             result = pool_manager.grade_submission(student, work)
             grade.assert_not_called()
@@ -164,6 +164,31 @@ class ExamFlow(unittest.TestCase):
         results = self.admin.get(f"/api/admin/exam/{exam_id}/results").json
         self.assertEqual(results[0]["score"], 40)
         self.assertEqual(self.save({"q1": "late"}).status_code, 403)
+
+    def test_submission_rolls_back_drafts_and_history_then_retries_once(self):
+        self.start()
+        self.assertEqual(self.save({"q1": "previous", "q2": "other draft"}).status_code, 200)
+        with closing(sqlite3.connect(self.database)) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_test_grade BEFORE INSERT ON grade_jobs
+                BEGIN SELECT RAISE(ABORT, 'test failure'); END
+            """)
+        payload = {"exam_id": EXAM["exam_id"], "questions": [{"question_id": "q1", "code": "final"}]}
+        with self.assertLogs(self.app.logger.name, level="ERROR"):
+            failed = self.student.post("/api/client/submit", json=payload)
+        self.assertEqual(failed.status_code, 503)
+        self.assertIsNone(tm.grade_result(EXAM["exam_id"], "12345"))
+        self.assertEqual(tm.load_student_codes("12345")["q1"]["code"], "previous")
+        self.assertEqual([r["kind"] for r in tm.process_history(EXAM["exam_id"], "12345")],
+                         ["autosave", "autosave"])
+        with closing(sqlite3.connect(self.database)) as conn:
+            conn.execute("DROP TRIGGER reject_test_grade")
+        self.assertEqual(self.student.post("/api/client/submit", json=payload).status_code, 202)
+        payload["questions"][0]["code"] = "ignored"
+        self.assertEqual(self.student.post("/api/client/submit", json=payload).status_code, 200)
+        self.assertEqual(tm.next_grade()[2]["answers"], {"q1": "final", "q2": "other draft"})
+        self.assertEqual([r["kind"] for r in tm.process_history(EXAM["exam_id"], "12345")],
+                         ["autosave", "autosave", "submit"])
 
     def test_end_freezes_disconnected_student_and_exports_only_consenting(self):
         self.start()

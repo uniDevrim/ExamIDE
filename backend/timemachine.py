@@ -248,30 +248,35 @@ def load_all_students() -> list[dict]:
 # ── code_snapshots ────────────────────────────────────────────────────────────
 
 def save_snapshots(exam_id, student_no, answers, language, trigger, *, update_latest=True):
-    timestamp = datetime.now(timezone.utc).isoformat()
-    mirrored = []
     with _lock, closing(_get_conn()) as conn:
         with conn:
-            for question_id, code in answers.items():
-                if update_latest:
-                    cursor = conn.execute("""
-                        INSERT INTO code_snapshots (student_no, question_id, code, lang, saved_at, trigger)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(student_no, question_id) DO UPDATE SET
-                            code = excluded.code, lang = excluded.lang,
-                            saved_at = excluded.saved_at, trigger = excluded.trigger
-                        WHERE code_snapshots.code != excluded.code OR excluded.trigger != 'autosave'
-                    """, (student_no, question_id, code, language, timestamp, trigger))
-                    if not cursor.rowcount:
-                        continue
-                conn.execute("""
-                    INSERT INTO process_log (exam_id, student_no, question_id, timestamp, kind, code, language)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (exam_id, student_no, question_id, timestamp, trigger, code, language))
-                mirrored.append({"timestamp": timestamp, "question_id": question_id,
-                                 "code": code, "language": language, "kind": trigger})
+            mirrored = _write_snapshots(conn, exam_id, student_no, answers, language, trigger, update_latest)
         for row in mirrored:
             append_history(exam_id, student_no, row)
+
+
+def _write_snapshots(conn, exam_id, student_no, answers, language, trigger, update_latest):
+    timestamp = datetime.now(timezone.utc).isoformat()
+    mirrored = []
+    for question_id, code in answers.items():
+        if update_latest:
+            cursor = conn.execute("""
+                INSERT INTO code_snapshots (student_no, question_id, code, lang, saved_at, trigger)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(student_no, question_id) DO UPDATE SET
+                    code = excluded.code, lang = excluded.lang,
+                    saved_at = excluded.saved_at, trigger = excluded.trigger
+                WHERE code_snapshots.code != excluded.code OR excluded.trigger != 'autosave'
+            """, (student_no, question_id, code, language, timestamp, trigger))
+            if not cursor.rowcount:
+                continue
+        conn.execute("""
+            INSERT INTO process_log (exam_id, student_no, question_id, timestamp, kind, code, language)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (exam_id, student_no, question_id, timestamp, trigger, code, language))
+        mirrored.append({"timestamp": timestamp, "question_id": question_id,
+                         "code": code, "language": language, "kind": trigger})
+    return mirrored
 
 
 def record_event(exam_id, student_no, question_id, kind):
@@ -336,10 +341,27 @@ def has_consent(exam_id, student_no):
     return bool(row and row["consent"])
 
 
-def enqueue_grade(exam_id, student_no, work):
-    with _lock, closing(_get_conn()) as conn, conn:
-        conn.execute("INSERT OR IGNORE INTO grade_jobs (exam_id, student_no, work) VALUES (?, ?, ?)",
-                     (exam_id, student_no, json.dumps(work)))
+def save_submission(exam_id, student_no, work):
+    with _lock, closing(_get_conn()) as conn:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT 1 FROM grade_jobs WHERE exam_id = ? AND student_no = ?",
+                                    (exam_id, student_no)).fetchone()
+            if existing:
+                return False
+            conn.execute("INSERT OR IGNORE INTO participants (exam_id, student_no) VALUES (?, ?)",
+                         (exam_id, student_no))
+            mirrored = _write_snapshots(
+                conn, exam_id, student_no, work["answers"], work["language"], "submit", True,
+            )
+            drafts = conn.execute("SELECT question_id, code FROM code_snapshots WHERE student_no = ?",
+                                  (student_no,)).fetchall()
+            submission = {**work, "answers": {row["question_id"]: row["code"] for row in drafts}}
+            conn.execute("INSERT INTO grade_jobs (exam_id, student_no, work) VALUES (?, ?, ?)",
+                         (exam_id, student_no, json.dumps(submission)))
+        for row in mirrored:
+            append_history(exam_id, student_no, row)
+    return True
 
 
 def next_grade():

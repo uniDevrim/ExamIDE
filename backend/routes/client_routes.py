@@ -1,4 +1,6 @@
-from flask import Blueprint, jsonify, request, session
+import sqlite3
+
+from flask import Blueprint, current_app, jsonify, request, session
 
 from .. import timemachine as tm
 from ..execution_pool import pool_manager as exam
@@ -159,11 +161,12 @@ def submit():
             answers = answer_map(data.get("questions"), exam.exam_data["questions"])
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
-        tm.add_participant(exam_id, student)
-        tm.save_snapshots(exam_id, student, answers, exam.active_language, "submit")
-        snapshots = tm.load_student_codes(student)
-        exam.queue_submission(student, {key: row["code"] for key, row in snapshots.items()})
-        return jsonify(message="Submitted successfully", grading="pending"), 202
+        try:
+            queued = exam.queue_submission(student, answers)
+        except sqlite3.Error:
+            current_app.logger.exception("Could not save the submission")
+            return jsonify(error="Could not save the submission. Please retry."), 503
+        return jsonify(message="Submitted successfully", grading="pending"), 202 if queued else 200
 
 
 @client_bp.post("/process_event")

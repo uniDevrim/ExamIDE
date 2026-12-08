@@ -4,6 +4,8 @@ let userCode = {};  // { questionId_lang: code }
 const questions = []; // Sorular API'den yüklenecek
 let currentExamId = null;
 let submitted = false;
+let submittingExamId = null;
+let pendingPreview = null;
 let hydrated = false;
 let restoring = false;
 let writes = Promise.resolve();
@@ -147,6 +149,7 @@ function initMonacoEditor() {
         if (q) {
             loadQuestion(currentQuestion);
         }
+        updateExamControls();
     });
 }
 
@@ -385,6 +388,7 @@ function startTimer() {
         if (examTimeSeconds <= 0) {
             clearInterval(timerInterval);
             timerInterval = null;
+            updateExamControls();
             doPoll();
         }
     }, 1000);
@@ -423,17 +427,19 @@ function setupOutputPanel() {
 // ========================================
 // Run & Submit
 // ========================================
-function testCode(event) {
+async function testCode(event) {
     if (event) event.preventDefault();
 
     const q = questions[currentQuestion];
-    if (!q || !monacoEditor || !canEdit()) return;
+    if (!q || !monacoEditor || !canEdit() || pendingPreview) return;
 
     const code = monacoEditor.getValue();
     const language = currentLanguage || document.getElementById('languageSelect').value.toLowerCase();
     const outputElement = document.getElementById('outputBody');
     const panel = document.querySelector('.output-panel');
-    const btn = document.getElementById('btnRunCode') || document.querySelector('.btn-run');
+    const preview = { examId: currentExamId, question: q };
+    pendingPreview = preview;
+    updateExamControls();
 
     panel.classList.remove('collapsed');
     outputElement.className = 'output-body';
@@ -444,46 +450,39 @@ function testCode(event) {
         </div>
     `;
 
-    if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = '<i class="bi bi-hourglass-split"></i> Çalıştırılıyor...';
-    }
-
     // Açık olan test senaryolarını backend /api/client/test endpoint'inde çalıştır
-    const examId = currentExamId;
+    const examId = preview.examId;
     const snapshot = { exam_id: examId, code, question_id: 'q' + q.id };
     const save = writes.then(async () => {
+        if (examId !== currentExamId || !canEdit()) return false;
         const response = await postJson('/api/client/save_code', snapshot);
-        if (response.ok && examId === currentExamId) savedAnswers.set(q.id, code);
-        return response.ok;
+        if (!response.ok) throw new Error('Kod kaydedilemedi.');
+        if (examId === currentExamId) savedAnswers.set(q.id, code);
+        return true;
     });
     writes = save.catch(() => {});
-    const request = save.then(alreadySaved => postJson('/api/client/test', {
-        ...snapshot, language, already_saved: alreadySaved
-    }));
-    request
-    .then(res => {
+    const stillViewing = () => preview === pendingPreview
+        && currentExamId === examId && questions[currentQuestion] === q;
+    try {
+        if (!await save || !stillViewing() || !canEdit()) return;
+        const res = await postJson('/api/client/test', {...snapshot, language, already_saved: true});
+        const data = await res.json();
         if (!res.ok) {
-            return res.json().then(err => { throw new Error(err.error || "Sunucu hatası"); });
+            throw new Error(data.error || 'Sunucu hatası');
         }
-        return res.json();
-    })
-    .then(data => {
-        if (currentExamId === examId && questions[currentQuestion] === q) renderTestResults(data);
-    })
-    .catch(err => {
-        outputElement.innerHTML = `
+        if (stillViewing() && canEdit()) renderTestResults(data);
+    } catch (err) {
+        if (stillViewing() && canEdit()) outputElement.innerHTML = `
             <div style="color:var(--accent-danger, #ef4444); padding: 8px;">
                 <i class="bi bi-exclamation-octagon-fill"></i> <strong>Hata:</strong> ${escapeHtml(err.message)}
             </div>
         `;
-    })
-    .finally(() => {
-        if (btn) {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-play-fill"></i> Çalıştır';
+    } finally {
+        if (pendingPreview === preview) {
+            pendingPreview = null;
+            updateExamControls();
         }
-    });
+    }
 }
 
 // "Çalıştır" butonu test senaryolarını koşturan testCode fonksiyonunu tetikler
@@ -631,6 +630,7 @@ function updateProgressDots() {
 // Exam Finish
 // ========================================
 function showFinishModal() {
+    if (!canEdit() || !monacoEditor) return;
     const summaryEl = document.getElementById('examSummary');
     
     let summaryHTML = '<div style="margin-bottom: 15px; color: var(--text-secondary);">Sınavı bitirdiğinizde cevaplarınız değerlendirmeye gönderilir.</div>';
@@ -649,16 +649,16 @@ function showFinishModal() {
 }
 
 async function confirmFinishExam() {
-    if (!canEdit()) return;
-    bootstrap.Modal.getInstance(document.getElementById('finishModal')).hide();
+    if (!canEdit() || !monacoEditor) return;
     saveCurrentCode();
     const examId = currentExamId;
     const answers = questions.flatMap(q => {
         const code = userCode[q.id + '_' + currentLanguage];
         return code === undefined ? [] : [{ question_id: 'q' + q.id, code }];
     });
-    const button = document.querySelector('.btn-finish-exam');
-    button.disabled = true;
+    submittingExamId = examId;
+    updateExamControls();
+    bootstrap.Modal.getInstance(document.getElementById('finishModal'))?.hide();
     try {
         await writes;
         const response = await postJson('/api/client/submit', { exam_id: examId, questions: answers });
@@ -666,13 +666,17 @@ async function confirmFinishExam() {
         if (!response.ok) throw new Error(result.error || 'Teslim başarısız.');
         if (examId === currentExamId) {
             submitted = true;
-            updateExamControls();
+            document.getElementById('draftSaveError').hidden = true;
             document.getElementById('overlayEnded').classList.add('active');
             showToast('Cevaplarınız teslim edildi.', 'success');
         }
     } catch (error) {
-        button.disabled = !canEdit();
-        showToast(error.message, 'error');
+        if (examId === currentExamId && !submitted) showToast(error.message, 'error');
+    } finally {
+        if (submittingExamId === examId) {
+            submittingExamId = null;
+            updateExamControls();
+        }
     }
 }
 
@@ -703,7 +707,8 @@ let pollPending = false;
 let processEvents = Promise.resolve();
 
 function canEdit() {
-    return _lastExamState === 'running' && hydrated && !submitted && examTimeSeconds > 0;
+    return _lastExamState === 'running' && hydrated && !submitted
+        && submittingExamId !== currentExamId && examTimeSeconds > 0;
 }
 
 function reportProcessEvent(kind) {
@@ -747,10 +752,14 @@ function handleExamStatus(status) {
         hydrated = false;
         restoring = false;
         submitted = false;
+        submittingExamId = null;
+        pendingPreview = null;
+        writes = Promise.resolve();
         userCode = {};
         savedAnswers.clear();
         questions.length = 0;
         document.getElementById('researchConsent').checked = false;
+        document.getElementById('draftSaveError').hidden = true;
     }
     _lastExamState = status.state;
     submitted = submitted || status.submitted;
@@ -809,7 +818,13 @@ async function showExamResource(id) {
 
 function updateExamControls() {
     _setEditorReadOnly(!canEdit());
-    document.querySelector('.btn-finish-exam').disabled = !canEdit();
+    const enabled = Boolean(monacoEditor) && canEdit();
+    document.querySelector('.btn-finish-exam').disabled = !enabled;
+    const run = document.getElementById('btnRunCode');
+    run.disabled = !enabled || Boolean(pendingPreview);
+    run.innerHTML = pendingPreview
+        ? '<i class="bi bi-hourglass-split"></i> Çalıştırılıyor...'
+        : '<i class="bi bi-play-fill"></i> Çalıştır';
 }
 
 /** Editörü read-only veya yazılabilir yapar */
@@ -926,10 +941,14 @@ function startTimeMachineAutosave() {
             }
             if (!answers.length) return;
             const response = await postJson('/api/client/save_code', { exam_id: examId, answers });
-            if (response.ok && examId === currentExamId) {
+            if (!response.ok) throw new Error('Autosave failed');
+            if (examId === currentExamId) {
                 for (const answer of answers) savedAnswers.set(answer.question_id.slice(1), answer.code);
+                document.getElementById('draftSaveError').hidden = true;
             }
-        }).catch(() => {});
+        }).catch(() => {
+            if (examId === currentExamId && canEdit()) document.getElementById('draftSaveError').hidden = false;
+        });
     }, 10000);
 }
 

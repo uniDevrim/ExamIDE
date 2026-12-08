@@ -228,7 +228,7 @@ class ExamManager:
         }
 
     def queue_submission(self, student, answers):
-        tm.enqueue_grade(self.exam_id, student, self.grade_work(student, answers))
+        return tm.save_submission(self.exam_id, student, self.grade_work(student, answers))
 
     def grade_submission(self, student, work):
         started = time.perf_counter()
