@@ -1,380 +1,403 @@
-from flask import Blueprint, request, jsonify, session
-from ..execution_pool import pool_manager
-from .. import timemachine as tm
-import time
-import json
-import os
-from datetime import datetime
+import sqlite3
+from datetime import datetime, timezone
 
-client_bp = Blueprint('client_bp', __name__)
+from flask import Blueprint, current_app, jsonify, request, session
+
+from .. import login_store
+from .. import timemachine as tm
+from ..execution_pool import pool_manager as exam
+from ..reference import resolve_cases
+from ..sandbox import DEFAULT_RUN_MEMORY, LANGUAGES
+from ..telemetry import request_id
+from ..variants import InvalidQuestion, public_cases, question_key, valid_id
+from .auth_routes import session_hash, student_session_valid
+
+client_bp = Blueprint("client_bp", __name__)
+CODE_LIMIT = 64 * 1024
+EVENTS = {"focus_lost", "focus_returned", "copy", "cut", "paste", "drop", "contextmenu",
+          "fullscreen_enter", "fullscreen_exit", "window_small", "idle"}
+EDIT_SOURCES = ("input", "type", "undo", "redo", "suggestion", "format", "auto")
+
+
+@client_bp.errorhandler(InvalidQuestion)
+def invalid_variant(_error):
+    return client_error("variant_unavailable", "Soru öğretim elemanı tarafından incelenmelidir.", 409)
+
+
+def client_error(code, message, status):
+    return jsonify(error=message, code=code), status
+
+
+def login_required(status=401):
+    return client_error("student_login_required", "Öğrenci girişi gerekli.", status)
+
+
+def exam_changed(status=401):
+    return client_error("exam_changed", "Sınav oturumu değişti.", status)
+
+
+def editing_closed():
+    return client_error("editing_closed", "Sınav etkin değil veya cevaplarınız teslim edildi.", 403)
+
+
+def invalid_answers():
+    return client_error("invalid_answers", "Soru veya cevap bilgileri geçersiz.", 400)
+
+
+def execution_busy():
+    response, status = client_error("execution_busy", "Çalıştırma sırası dolu. Tekrar deneyin.", 503)
+    response.headers["Retry-After"] = "2"
+    return response, status
+
+
+def preview_response(result):
+    payload, status = result
+    response = jsonify(payload)
+    if status in (202, 503):
+        response.headers["Retry-After"] = "2" if status == 503 else "1"
+    return response, status
+
+
+def submit_preview(operation):
+    if not exam.preview_queue.has_pending() and exam.preview_slots.acquire(blocking=False):
+        try:
+            return preview_response(operation())
+        finally:
+            exam.preview_slots.release()
+    if request.headers.get("Prefer") == "respond-async":
+        deferred = exam.preview_queue.submit(session_hash(), operation)
+        if deferred:
+            ticket, position = deferred
+            return preview_response(({
+                "status": "queued", "queue_position": position, "ticket": ticket,
+            }, 202))
+    return execution_busy()
+
+
+def preview_operation(student, execute):
+    # Flask request globals are unavailable to the queue worker.
+    exam_id, owner = exam.exam_id, session_hash()
+    trace = request_id.get()
+
+    def operation():
+        token = request_id.set(trace)
+        try:
+            with exam.lock:
+                exam.refresh_state()
+                if student and (exam_id != exam.exam_id or exam.student_state(student) != "running"
+                                or not login_store.login_valid(owner, exam_id, student)
+                                or tm.grade_result(exam_id, student) is not None):
+                    return {"error": "Sınav etkin değil veya cevaplarınız teslim edildi.", "code": "editing_closed"}, 403
+                if not student and not login_store.login_valid(owner, "", "admin"):
+                    return {"error": "Oturum artık geçerli değil.", "code": "session_expired"}, 401
+            return execute(), 200
+        except InvalidQuestion:
+            return {"error": "Soru öğretim elemanı tarafından incelenmelidir.", "code": "variant_unavailable"}, 409
+        except Exception:
+            return {"error": "Çalıştırma hizmetine ulaşılamıyor.", "code": "execution_unavailable"}, 503
+        finally:
+            request_id.reset(token)
+
+    return operation
+
+
+@client_bp.get("/preview/<ticket>")
+def poll_preview(ticket):
+    result = exam.preview_queue.poll(session_hash(), ticket)
+    if result is None:
+        return client_error("preview_not_found", "Çalıştırma isteği bulunamadı.", 404)
+    return preview_response(result)
+
+
+def student_id():
+    return session.get("user", {}).get("no")
 
 
 @client_bp.before_request
-def check_student_session():
-    if 'user' not in session and not session.get('is_admin'):
-        return jsonify({"error": "Unauthorized"}), 401
+def check_student():
+    if not session.get("is_admin"):
+        student = student_id()
+        with exam.lock:
+            known = student in exam.students and student_session_valid(exam.exam_id, student)
+        if not known:
+            session.clear()
+            return login_required()
+    if request.method == "POST" and not isinstance(request.get_json(silent=True), dict):
+        return client_error("invalid_json", "Geçerli bir JSON nesnesi gerekli.", 400)
 
 
-
-@client_bp.route('/exam/status', methods=['GET'])
-def exam_status():
-    # Update last-seen for the student on every poll (usually every few seconds)
-    if 'user' in session:
-        student_id = session['user'].get('no')
-        if student_id:
-            pool_manager.touch_student(student_id, request.remote_addr)
-
-    return jsonify(pool_manager.get_exam_status()), 200
-
-@client_bp.route('/run', methods=['POST'])
-def run_code():
-    if pool_manager.exam_state != "running" and not session.get('is_admin'):
-        return jsonify({"stdout": "", "stderr": "Hata: Sınav aktif değil.", "exit_code": -1}), 403
-    
-    data = request.json or {}
-    code = data.get('code')
-    lang = data.get('language', 'python') 
-
-    if not code:
-        return jsonify({"stdout": "", "stderr": "Error: No code provided", "exit_code": -1}), 400
-    
-    if lang not in ["python", "cpp", "csharp"]:
-        return jsonify({"stdout": "", "stderr": f"Error: Language '{lang}' not supported", "exit_code": -1}), 400
-
-    container = None
-    try:
-        container = pool_manager.get_container(lang)
-
-        if container is None:
-            return jsonify({"stdout": "", "stderr": "Hata: Bu dil için hazır konteyner bulunamadı. Sınav başlatılmamış olabilir.", "exit_code": -1}), 503
-
-        try:
-            container.reload() 
-            if container.status != "running":
-                raise Exception("Stale container")
-        except:
-            container = pool_manager.get_container(lang)
-        
-        if container is None:
-            return jsonify({"stdout": "", "stderr": "Hata: Bu dil için hazır konteyner bulunamadı. Sınav başlatılmamış olabilir.", "exit_code": -1}), 503
-        
-        exec_cmd = ""
-        
-        if lang == "python":
-            pool_manager.copy_code(container, "main.py", code)
-            exec_cmd = "python3 /tmp/main.py" 
-            
-        elif lang == "cpp":
-            pool_manager.copy_code(container, "main.cpp", code)
-            exec_cmd = "g++ -o /tmp/app /tmp/main.cpp && chmod +x /tmp/app && /tmp/app"
-            
-        elif lang == "csharp":
-            pool_manager.copy_code(container, "Program.cs", code)
-            exec_cmd = "cd /tmp && dotnet run"
-
-        stdin_input = data.get('stdin_input', '')
-        if stdin_input:
-            pool_manager.copy_code(container, "stdin.txt", stdin_input)
-            exec_cmd = f"{exec_cmd} < /tmp/stdin.txt"
-
-        start_time = time.time()
-        
-        # Timeout wrapping
-        full_exec_cmd = f"timeout 10 sh -c '{exec_cmd}'"
-        
-        exit_code, output_bytes = container.exec_run(
-            full_exec_cmd, 
-            demux=True 
-        )
-        
-        stdout = output_bytes[0].decode() if output_bytes[0] else ""
-        stderr = output_bytes[1].decode() if output_bytes[1] else ""
-        
-        if exit_code == 124:
-            stderr = (stderr + "\n[Hata] Zaman aşımı: Kod 10 saniyeden uzun sürdü.").strip()
-        
-        return jsonify({
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "duration": round(time.time() - start_time, 2)
-        })
-
-    except Exception as e:
-        print(f"[-] CRITICAL ERROR: {e}")
-        return jsonify({"stdout": "", "stderr": f"System Error: {str(e)}", "exit_code": -1}), 500
-        
-    finally:
-        # TimeMachine: "Çalıştır" işlemi sırasında snapshot + history kaydet
-        code_to_save = data.get('code', '')
-        question_id  = data.get('question_id', 'q1')
-        user         = session.get('user', {})
-        student_no   = user.get('no', '')
-        if student_no and code_to_save:
-            try:
-                tm.save_code_snapshot(
-                    student_no=student_no,
-                    question_id=question_id,
-                    code=code_to_save,
-                    lang=lang,
-                    trigger='run'
-                )
-                # Playback geçmişine de ekle
-                exam_id = pool_manager.exam_data.get('exam_id', 'exam_001') if pool_manager.exam_data else 'exam_001'
-                tm.append_history(exam_id, student_no, question_id, code_to_save)
-            except Exception as snap_err:
-                print(f"[TimeMachine] snapshot hatası: {snap_err}")
-        if container:
-            pool_manager.cleanup(container)
+def answer_map(items, questions):
+    if not isinstance(items, list) or len(items) > len(questions):
+        raise ValueError("Invalid answers")
+    answers = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid answer")
+        key = question_key(item.get("question_id"), questions)
+        code = item.get("code")
+        if key is None or not isinstance(code, str) or len(code.encode()) > CODE_LIMIT:
+            raise ValueError("Invalid question or code")
+        canonical = "q" + key
+        if canonical in answers:
+            raise ValueError("Duplicate answer")
+        answers[canonical] = code
+    return answers
 
 
-@client_bp.route('/test', methods=['POST'])
-def test_code():
-    """Öğrencinin kodunu sadece açık olan ilk 2 test senaryosu üzerinde çalıştırır."""
-    if pool_manager.exam_state != "running" and not session.get('is_admin'):
-        return jsonify({"error": "Sınav aktif değil."}), 403
-
-    data = request.json or {}
-    code = data.get('code', '')
-    lang = data.get('language') or pool_manager.active_language or 'python'
-    question_id = str(data.get('question_id', '1'))
-
-    q_key = question_id.replace('q', '') if question_id.startswith('q') else question_id
-    raw_questions = pool_manager.exam_data.get('questions', {}) if pool_manager.exam_data else {}
-    q_data = raw_questions.get(q_key)
-
-    if not q_data:
-        return jsonify({"error": f"Soru {question_id} bulunamadı."}), 404
-
-    all_tests = q_data.get('test-cases', [])
-    visible_tests = all_tests[:2]
-    total_count = len(all_tests)
-    visible_count = len(visible_tests)
-    hidden_count = max(0, total_count - visible_count)
-
-    function_name = q_data.get('function_name', '')
-    parameters = q_data.get('parameters', [])
-    return_type = q_data.get('return_type', '')
-    timeout_val = q_data.get('run-time-limit', 10)
-
-    # TimeMachine snapshot kaydı
-    user = session.get('user', {})
-    student_no = user.get('no', '')
-    if student_no and code:
-        try:
-            tm.save_code_snapshot(
-                student_no=student_no,
-                question_id=f"q{q_key}",
-                code=code,
-                lang=lang,
-                trigger='test'
-            )
-        except Exception as e:
-            print(f"[TimeMachine] snapshot hatası: {e}")
-
-    results = pool_manager.run_batch_tests(
-        code=code,
-        lang=lang,
-        function_name=function_name,
-        test_cases=visible_tests,
-        parameters=parameters,
-        return_type=return_type,
-        timeout=timeout_val
-    )
-
-    passed_count = sum(1 for r in results if r.get('passed') is True)
-
-    return jsonify({
-        "results": results,
-        "passed_count": passed_count,
-        "visible_count": visible_count,
-        "hidden_count": hidden_count,
-        "total_count": total_count
-    }), 200
+def preview_edit_time(data, key):
+    stamp = data.get("edited_at")
+    now = datetime.now(timezone.utc).timestamp()
+    if stamp is None:
+        return None
+    if type(stamp) not in (int, float) or not 0 <= stamp <= now + 60:
+        raise ValueError("Invalid edit time")
+    return {"q" + key: min(stamp, now)}
 
 
-@client_bp.route('/submit', methods=['POST'])
-def submit():
-    # Allow submission when exam is running OR ended (for auto-submit on time expiry / admin end)
-    if pool_manager.exam_state not in ("running", "ended") and not session.get('is_admin'):
-        return jsonify({"error": "Sınav aktif değil."}), 403
-
-    user = session.get('user', {})
-    data = request.json or {}
-    exam_id = data.get('exam_id') or (pool_manager.exam_data.get('exam_id', 'exam_001') if pool_manager.exam_data else 'exam_001')
-    
-    # Enforce student_id to be the logged-in session user's ID to prevent impersonation/tampering
-    if not session.get('is_admin'):
-        student_id = user.get('no')
-    else:
-        student_id = data.get('student_id') or user.get('no')
-
-    lang = data.get('language', 'python')
-    questions = data.get('questions') 
-
-    if not exam_id or not student_id or not questions:
-        return jsonify({"error": "Missing exam_id, student_id or questions"}), 400
-
-    # Sanitize inputs to prevent path traversal
-    if ".." in str(exam_id) or "/" in str(exam_id) or "\\" in str(exam_id) or \
-       ".." in str(student_id) or "/" in str(student_id) or "\\" in str(student_id):
-        return jsonify({"error": "Invalid request parameters"}), 400
-
-    submissions_dir = os.path.join('grader', 'submissions', str(exam_id))
-    os.makedirs(submissions_dir, exist_ok=True)
-    submission_path = os.path.join(submissions_dir, f"{student_id}.json")
-
-    if os.path.exists(submission_path):
-        return jsonify({"error": "Already submitted"}), 403
-
-    tests_dir = os.path.join('grader', 'test_cases', str(exam_id))
-    if not os.path.exists(tests_dir):
-        return jsonify({"error": "Exam not found"}), 404
-
-    result_questions = []
-
-    for q in questions:
-        question_id = q.get('question_id')
-        code = q.get('code', '')
-
-        # Sanitize question_id to prevent traversal
-        if ".." in str(question_id) or "/" in str(question_id) or "\\" in str(question_id):
-            return jsonify({"error": "Invalid question_id"}), 400
-
-        test_file = os.path.join(tests_dir, f"{question_id}.json")
-        if not os.path.exists(test_file):
-            result_questions.append({
-                "question_id": question_id,
-                "code": code,
-                "tests": []
-            })
+def edit_events(items, questions, earliest, latest):
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items[:128]:
+        if not isinstance(item, dict) or not valid_id(item.get("id")):
             continue
-
-        with open(test_file, encoding='utf-8') as f:
-            test_data = json.load(f)
-
-        function_name = test_data.get("function_name", "")
-        parameters = test_data.get("parameters", [])
-        return_type = test_data.get("return_type", "")
-        all_tests = test_data.get('tests', [])
-
-        q_num = question_id.replace('q', '') if question_id.startswith('q') else question_id
-        q_meta = (pool_manager.exam_data.get('questions', {}).get(q_num, {}) if pool_manager.exam_data else {})
-        timeout_val = q_meta.get('run-time-limit', 10)
-
-        if function_name:
-            test_results = pool_manager.run_batch_tests(
-                code=code,
-                lang=lang,
-                function_name=function_name,
-                test_cases=all_tests,
-                parameters=parameters,
-                return_type=return_type,
-                timeout=timeout_val
-            )
-        else:
-            # Fallback: eski stdin yöntemi
-            test_results = []
-            for test in all_tests:
-                stdin_input = test.get('input', '')
-                expected = str(test.get('expected', '')).strip()
-                passed = pool_manager.run_with_stdin(
-                    code=code,
-                    lang=lang,
-                    stdin_input=stdin_input,
-                    expected_output=expected
-                )
-                test_results.append({
-                    "passed": passed,
-                    "expected": expected,
-                    "actual": expected if passed else "",
-                    "status": "passed" if passed else "failed",
-                    "error_type": None if passed else "wrong_answer"
-                })
-
-        result_questions.append({
-            "question_id": question_id,
-            "code": code,
-            "tests": test_results
-        })
-
-    # Toplam ve geçen test sayısını hesapla
-    total_count = sum(len(q_res["tests"]) for q_res in result_questions)
-    passed_count = sum(
-        sum(1 for t in q_res["tests"] if (isinstance(t, dict) and t.get("passed") is True) or t is True)
-        for q_res in result_questions
-    )
-
-    submission = {
-        "student_id": student_id,
-        "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "total_tests": total_count,
-        "passed_tests": passed_count,
-        "questions": result_questions
-    }
-
-    with open(submission_path, 'w', encoding='utf-8') as f:
-        json.dump(submission, f, indent=2, ensure_ascii=False)
-
-    return jsonify({
-        "message": "Submitted successfully",
-        "passed_tests": passed_count,
-        "total_tests": total_count,
-        "questions": result_questions
-    }), 200
+        question = question_key(item.get("question_id"), questions)
+        stamp = item.get("timestamp")
+        source = item.get("source")
+        counts = [item.get(field) for field in ("range_offset", "range_length", "inserted_length", "characters")]
+        if (question is None or type(stamp) not in (int, float) or not earliest <= stamp <= latest
+                or source not in EDIT_SOURCES or any(type(count) is not int or not 0 <= count <= CODE_LIMIT
+                                                     for count in counts)):
+            continue
+        if counts[3] <= counts[2]:
+            result.append((item["id"], "q" + question, datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                           *counts, source))
+    return result
 
 
-# ── TimeMachine Endpoints ────────────────────────────────────────────────────
+def permit_edit(student, data):
+    exam.refresh_state()
+    return (exam.student_state(student) == "running" and data.get("exam_id", exam.exam_id) == exam.exam_id
+            and (not student or student_session_valid(exam.exam_id, student))
+            and (not student or tm.grade_result(exam.exam_id, student) is None))
 
-@client_bp.route('/save_code', methods=['POST'])
+
+@client_bp.get("/exam/status")
+@client_bp.get("/exam/heartbeat")
+def exam_status():
+    student = student_id()
+    if student:
+        with exam.lock:
+            if not student_session_valid(exam.exam_id, student):
+                return exam_changed()
+            exam.touch_student(student, request.remote_addr)
+            if request.args.get("exam_id") == exam.exam_id:
+                key = question_key(request.args.get("question_id"), exam.student_question_keys(student))
+                if key is not None:
+                    exam.visit_question(student, key)
+            details = request.path.endswith("/status") or request.args.get("exam_id") != exam.exam_id
+            return jsonify(exam.get_exam_status(student, details=details))
+    return jsonify(exam.get_exam_status())
+
+
+@client_bp.post("/run")
+def run_code():
+    data = request.get_json()
+    student = student_id()
+    code = data.get("code")
+    stdin = data.get("stdin_input", "")
+    with exam.lock:
+        if not permit_edit(student, data) and not session.get("is_admin"):
+            return editing_closed()
+        language = exam.active_language or data.get("language", "python")
+        questions = exam.student_question_keys(student) if student else exam.exam_data.get("questions", {})
+        identifier = data.get("question_id")
+        if identifier is None and questions:
+            identifier = "q" + next(iter(questions))
+        question = question_key(identifier, questions)
+        if student and question is None:
+            return client_error("question_not_found", "Soru bulunamadı.", 404)
+        profile = questions.get(question, {})
+        if (not isinstance(code, str) or not code or len(code.encode()) > CODE_LIMIT
+                or not isinstance(stdin, str) or len(stdin.encode()) > CODE_LIMIT
+                or not isinstance(language, str) or language not in LANGUAGES):
+            return client_error("invalid_execution", "Çalıştırma isteği geçersiz.", 400)
+        if student:
+            try:
+                edited_at = preview_edit_time(data, question)
+            except ValueError:
+                return client_error("invalid_edit_time", "Düzenleme zamanı geçersiz.", 400)
+            tm.save_snapshots(exam.exam_id, student, {"q" + question: code}, language, "run",
+                              update_latest=data.get("already_saved") is not True, edited_at=edited_at)
+        operation = preview_operation(student, lambda: exam.sandbox.run_code(
+            code, language, stdin, timeout=profile.get("run-time-limit", 10),
+            memory_mib=profile.get("memory-limit", DEFAULT_RUN_MEMORY),
+        ))
+    return submit_preview(operation)
+
+
+@client_bp.post("/test")
+def test_code():
+    data = request.get_json()
+    student = student_id()
+    if not student:
+        return login_required(403)
+    with exam.lock:
+        if not permit_edit(student, data):
+            return editing_closed()
+        questions = exam.student_questions(student)
+        key = question_key(data.get("question_id"), questions)
+        if key is None:
+            return client_error("question_not_found", "Soru bulunamadı.", 404)
+        try:
+            answers = answer_map([data], questions)
+        except ValueError:
+            return invalid_answers()
+        language = exam.active_language
+        try:
+            edited_at = preview_edit_time(data, key)
+        except ValueError:
+            return client_error("invalid_edit_time", "Düzenleme zamanı geçersiz.", 400)
+        exam_id = exam.exam_id
+        tm.save_snapshots(exam_id, student, answers, language, "test",
+                          update_latest=data.get("already_saved") is not True, edited_at=edited_at)
+        question = questions[key]
+        cases = question.get("test-cases", [])
+
+        def execute():
+            visible = resolve_cases(exam.sandbox, exam_id, key, language, question, public_cases(cases))
+            results = exam.sandbox.grade(answers["q" + key], language, question, visible)
+            return {
+                "results": results, "passed_count": sum(result["passed"] for result in results),
+                "visible_count": len(results), "hidden_count": len(cases) - len(results), "total_count": len(cases),
+            }
+
+        operation = preview_operation(student, execute)
+    return submit_preview(operation)
+
+
+@client_bp.post("/save_code")
 def save_code():
-    """
-    Frontend'den 10 saniyede bir gelen otomatik kaydetme isteği.
-    Body: { "question_id": "q1", "code": "...", "language": "python" }
-    """
-    if pool_manager.exam_state != "running" and not session.get('is_admin'):
-        return jsonify({"error": "Sınav aktif değil"}), 403
+    student = student_id()
+    if not student:
+        return login_required(403)
+    data = request.get_json()
+    with exam.lock:
+        running = permit_edit(student, data)
+        cutoff = exam.save_cutoff(student)
+        now = datetime.now(timezone.utc).timestamp()
+        if not running and (not cutoff or data.get("exam_id") != exam.exam_id
+                            or not student_session_valid(exam.exam_id, student)
+                            or now >= cutoff.timestamp() + exam.save_grace
+                            or tm.grade_result(exam.exam_id, student) is not None):
+            return editing_closed()
+        items = data.get("answers", [data])
+        try:
+            questions = exam.student_question_keys(student)
+            answers = answer_map(items, questions)
+        except ValueError:
+            return invalid_answers()
+        edited_at = {}
+        for item in items:
+            stamp = item.get("edited_at")
+            if running and stamp is None:
+                continue
+            if type(stamp) not in (float, int) or not 0 <= stamp <= now + 60:
+                return client_error("invalid_edit_time", "Düzenleme zamanı geçersiz.", 400)
+            if not running and stamp > cutoff.timestamp():
+                return editing_closed()
+            edited_at["q" + question_key(item["question_id"], questions)] = min(stamp, now)
+        events = edit_events(data.get("edit_events"), questions, exam.exam_started_at.timestamp() - 2,
+                            now + 2 if running else cutoff.timestamp())
+        saved_at = tm.save_snapshots(exam.exam_id, student, answers, exam.active_language, "autosave",
+                                     edited_at=edited_at, edit_events=events)
+        return jsonify(status="saved", saved_at=saved_at)
 
-    user = session.get('user', {})
-    student_no = user.get('no', '')
 
-    data = request.json or {}
-    question_id = data.get('question_id', 'q1')
-    code        = data.get('code', '')
-    lang        = data.get('language')
-
-    if not code:
-        return jsonify({"skipped": "empty code"}), 200
-
-    try:
-        tm.save_code_snapshot(
-            student_no=student_no,
-            question_id=question_id,
-            code=code,
-            lang=lang,
-            trigger='autosave'
-        )
-        exam_id = pool_manager.exam_data.get('exam_id', 'exam_001') if pool_manager.exam_data else 'exam_001'
-        tm.append_history(exam_id, student_no, question_id, code)
-        return jsonify({"status": "saved"}), 200
-    except Exception as e:
-        print(f"[TimeMachine] save_code hatası: {e}")
-        return jsonify({"error": str(e)}), 500
-
-
-@client_bp.route('/my_codes', methods=['GET'])
+@client_bp.get("/my_codes")
 def my_codes():
-    """
-    Öğrencinin tüm sorulardaki son kaydedilmiş kodlarını döner.
-    Sayfa yenilemesi / reconnect sonrası editörü restore etmek için kullanılır.
-    Dönüş: { "q1": { "code": "...", "lang": "python", "saved_at": "..." }, ... }
-    """
-    user = session.get('user', {})
-    student_no = user.get('no', '')
+    with exam.lock:
+        if student_id() and not student_session_valid(exam.exam_id, student_id()):
+            return exam_changed()
+        if request.args.get("exam_id", exam.exam_id) != exam.exam_id:
+            return exam_changed(409)
+        return jsonify(exam.student_codes(student_id()))
 
-    try:
-        codes = tm.load_student_codes(student_no)
-        return jsonify(codes), 200
-    except Exception as e:
-        print(f"[TimeMachine] my_codes hatası: {e}")
-        return jsonify({"error": str(e)}), 500
+
+@client_bp.post("/submit")
+def submit():
+    student = student_id()
+    if not student:
+        return login_required(403)
+    data = request.get_json()
+    with exam.lock:
+        exam.refresh_state()
+        if not student_session_valid(exam.exam_id, student):
+            return exam_changed()
+        exam_id = data.get("exam_id", exam.exam_id)
+        if not valid_id(exam_id):
+            return client_error("invalid_exam", "Sınav bilgisi geçersiz.", 400)
+        result = tm.grade_result(exam_id, student)
+        if result is not None:
+            complete = result and result.get("grading") != "needs_review"
+            return jsonify(message="Cevaplarınız teslim edildi.", grading="complete" if complete else "pending")
+        if exam_id != exam.exam_id or exam.student_state(student) != "running":
+            return editing_closed()
+        try:
+            questions = exam.student_question_keys(student)
+            answers = answer_map(data.get("questions"), questions)
+        except ValueError:
+            return invalid_answers()
+        try:
+            events = edit_events(data.get("edit_events"), questions,
+                                exam.exam_started_at.timestamp() - 2, datetime.now(timezone.utc).timestamp() + 2)
+            queued = exam.queue_submission(student, answers, edit_events=events)
+        except sqlite3.Error:
+            current_app.logger.exception("Could not save the submission")
+            return client_error("submission_failed", "Teslim kaydedilemedi. Tekrar deneyin.", 503)
+        return jsonify(message="Cevaplarınız teslim edildi.", grading="pending"), 202 if queued else 200
+
+
+@client_bp.post("/process_event")
+def process_event():
+    student = student_id()
+    data = request.get_json()
+    kind = data.get("kind")
+    if not student or not isinstance(kind, str) or kind not in EVENTS:
+        return client_error("invalid_event", "Olay bilgisi geçersiz.", 400)
+    with exam.lock:
+        if not permit_edit(student, data):
+            return editing_closed()
+        identifier = data.get("question_id")
+        key = question_key(identifier, exam.student_question_keys(student))
+        if identifier is not None and key is None:
+            return client_error("question_not_found", "Soru bulunamadı.", 404)
+        tm.record_event(exam.exam_id, student, "q" + key if key else None, kind)
+    return "", 204
+
+
+@client_bp.get("/resource/<resource_id>")
+def resource(resource_id):
+    student = student_id()
+    with exam.lock:
+        if not student or not permit_edit(student, request.args):
+            return editing_closed()
+        resource = exam.exam_data.get("resources", {}).get(resource_id)
+        if resource is None:
+            return client_error("resource_not_found", "Kaynak bulunamadı.", 404)
+        tm.record_event(exam.exam_id, student, resource_id, "reference")
+        return jsonify(title=resource["title"], text=resource["text"])
+
+
+@client_bp.post("/research_consent")
+def research_consent():
+    student = student_id()
+    data = request.get_json()
+    with exam.lock:
+        if (not student_session_valid(exam.exam_id, student)
+                or not exam.get_exam_status(student, details=False)["research_opt_in"]
+                or data.get("exam_id") != exam.exam_id or type(data.get("consent")) is not bool):
+            return client_error("consent_unavailable", "Araştırma tercih formu geçersiz veya kullanılamıyor.", 400)
+        if not tm.set_consent(exam.exam_id, student, data["consent"], exam.exam_data.get("consent_version", "1")):
+            return client_error("consent_cutoff", "Araştırma verisinin dışa aktarım süresi doldu.", 409)
+    return "", 204

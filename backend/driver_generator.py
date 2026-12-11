@@ -30,14 +30,11 @@ def _map_cpp_type(t: Optional[str]) -> str:
         return mapping[low]
 
     # std::vector desteği (örn: list<int>, vector<int>, int[])
-    if low.startswith("vector<") or low.startswith("std::vector<"):
-        return t if t.startswith("std::") else f"std::{t}"
-    if low.startswith("list<"):
-        inner = t[5:-1]
-        return f"std::vector<{_map_cpp_type(inner)}>"
     if low.endswith("[]"):
-        inner = t[:-2]
-        return f"std::vector<{_map_cpp_type(inner)}>"
+        return f"std::vector<{_map_cpp_type(t[:-2])}>"
+    for prefix in ("vector<", "std::vector<", "list<"):
+        if low.startswith(prefix) and low.endswith(">"):
+            return f"std::vector<{_map_cpp_type(t[len(prefix):-1])}>"
 
     return t
 
@@ -46,96 +43,69 @@ def generate_python_driver(student_code: str, function_name: str) -> str:
     """
     Python için test runner driver kodu üretir.
     stdin'den JSON test senaryolarını okur, öğrenci fonksiyonunu çağırır ve
-    her testin sonucunu stdout'a JSON dizisi olarak yazar.
+    her testin sonucunu fd 3'e JSON dizisi olarak yazar.
     Öğrencinin print çıktılarını test bazında yakalar.
     """
-    driver_template = f'''import sys
+    return f'''import sys
 import json
 import io
+import os
+import traceback
 
-__real_stdout = sys.stdout
-__real_stderr = sys.stderr
+__result_stream = os.fdopen(3, "w", encoding="utf-8", closefd=False)
+__nonce = os.environ["EXAMIDE_NONCE"]
 
-# Modül seviyesinde öğrencinin yaptığı printleri yakalamak için stdout yönlendirilir
-__module_stdout = io.StringIO()
-sys.stdout = __module_stdout
+def __error(kind, message):
+    return {{"status": "error", "error_type": kind, "message": message}}
 
-# --- Öğrenci Kodu Başlangıcı ---
-{student_code}
-# --- Öğrenci Kodu Sonu ---
-
-# Öğrenci kodu yüklendikten sonra stdout eski haline getirilir
-sys.stdout = __real_stdout
+def __runtime_error(error):
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename == "solution.py"]
+    location = f"Satır {{frames[-1].lineno}}: " if frames else ""
+    return __error("runtime", f"{{location}}{{type(error).__name__}}: {{error}}")
 
 def __run_driver():
-    raw_input = sys.stdin.read()
-    if not raw_input.strip():
-        __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n")
-        return
-
+    test_cases = json.load(sys.stdin)
+    sys.stdin = sys.__stdin__ = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    namespace = {{"__name__": "student_solution", "__file__": "solution.py"}}
+    module_out = sys.stdout = io.StringIO()
+    load_error = None
     try:
-        test_cases = json.loads(raw_input)
-    except Exception as e:
-        err_res = [{{
-            "index": 0,
-            "status": "error",
-            "error_type": "input_parse",
-            "message": f"Test verisi parse edilemedi: {{str(e)}}",
-            "stdout": __module_stdout.getvalue()
-        }}]
-        __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n" + json.dumps(err_res, ensure_ascii=False) + "\\n__EXAMIDE_JSON_END__\\n")
-        return
-
-    results = []
-    func = globals().get({repr(function_name)})
-    if not callable(func):
-        for i in range(len(test_cases)):
-            results.append({{
-                "index": i,
-                "status": "error",
-                "error_type": "runtime",
-                "message": f"{function_name} fonksiyonu bulunamadı veya çağrılabilir değil.",
-                "stdout": __module_stdout.getvalue() if i == 0 else ""
-            }})
-        __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n" + json.dumps(results, ensure_ascii=False) + "\\n__EXAMIDE_JSON_END__\\n")
-        return
-
-    module_top_out = __module_stdout.getvalue()
-
-    for i, tc in enumerate(test_cases):
-        args = tc.get("input", [])
-        if not isinstance(args, (list, tuple)):
-            args = [args]
-
-        captured_out = io.StringIO()
-        sys.stdout = captured_out
+        compiled = compile({student_code!r}, "solution.py", "exec", dont_inherit=True)
+    except SyntaxError as error:
+        load_error = __error("compilation", f"Satır {{error.lineno}}: {{error.msg}}")
+    else:
         try:
-            res = func(*args)
-            test_stdout = (module_top_out if i == 0 else "") + captured_out.getvalue()
-            results.append({{
-                "index": i,
-                "status": "success",
-                "output": res,
-                "stdout": test_stdout
-            }})
-        except Exception as err:
-            test_stdout = (module_top_out if i == 0 else "") + captured_out.getvalue()
-            results.append({{
-                "index": i,
-                "status": "error",
-                "error_type": "runtime",
-                "message": str(err),
-                "stdout": test_stdout
-            }})
-        finally:
-            sys.stdout = __real_stdout
+            exec(compiled, namespace)
+        except BaseException as error:
+            load_error = __runtime_error(error)
+    func = namespace.get({function_name!r})
+    if load_error is None and not callable(func):
+        load_error = __error("runtime", {f"{function_name} fonksiyonu bulunamadı."!r})
 
-    __real_stdout.write("\\n__EXAMIDE_JSON_START__\\n" + json.dumps(results, ensure_ascii=False) + "\\n__EXAMIDE_JSON_END__\\n")
+    rows = []
+    for index, case in enumerate(test_cases):
+        row = load_error.copy() if load_error else {{}}
+        captured = sys.stdout = io.StringIO()
+        if not row:
+            args = case.get("input", [])
+            try:
+                output = func(*(args if isinstance(args, list) else [args]))
+                row = {{"status": "success", "output": output}}
+            except BaseException as error:
+                row = __runtime_error(error)
+        diagnostics = (module_out.getvalue() if index == 0 else "") + captured.getvalue()
+        try:
+            encoded = json.dumps(dict(row, index=index, stdout=diagnostics), allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            row = __error("unserializable_return", "Dönüş değeri JSON biçimine dönüştürülemiyor.")
+            encoded = json.dumps(dict(row, index=index, stdout=diagnostics))
+        rows.append(encoded)
+    __result_stream.write(__nonce + "\\n[" + ",".join(rows) + "]\\n")
+    __result_stream.flush()
 
 if __name__ == "__main__":
     __run_driver()
 '''
-    return driver_template
 
 
 def generate_cpp_driver(student_code: str, function_name: str, parameters: List[Dict[str, Any]], return_type: str) -> str:
@@ -196,23 +166,32 @@ def generate_cpp_driver(student_code: str, function_name: str, parameters: List[
 #include <string>
 #include <sstream>
 #include <exception>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
 
 // --- Öğrenci Kodu Başlangıcı ---
+#line 1 "solution.cpp"
 {student_code}
+#line 1 "driver.cpp"
 // --- Öğrenci Kodu Sonu ---
 
 int main() {{
     std::ios_base::sync_with_stdio(false);
     std::cin.tie(NULL);
+    const auto* nonce = std::getenv("EXAMIDE_NONCE");
+    auto emit = [nonce](const std::string& result) {{
+        dprintf(3, "%s\\n%s\\n", nonce, result.c_str());
+    }};
 
     json test_cases;
     try {{
         std::string raw_input((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         if (raw_input.empty()) {{
-            std::cout << "\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n";
+            emit("[]");
             return 0;
         }}
         test_cases = json::parse(raw_input);
@@ -220,7 +199,7 @@ int main() {{
         json err_arr = json::array({{
             {{ {{"index", 0}}, {{"status", "error"}}, {{"error_type", "input_parse"}}, {{"message", e.what()}}, {{"stdout", ""}} }}
         }});
-        std::cout << "\\n__EXAMIDE_JSON_START__\\n" << err_arr.dump() << "\\n__EXAMIDE_JSON_END__\\n";
+        emit(err_arr.dump());
         return 0;
     }}
 
@@ -255,7 +234,7 @@ int main() {{
         std::cout.rdbuf(old_buf);
     }}
 
-    std::cout << "\\n__EXAMIDE_JSON_START__\\n" << results.dump() << "\\n__EXAMIDE_JSON_END__\\n" << std::endl;
+    emit(results.dump());
     return 0;
 }}
 """
@@ -273,9 +252,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 // --- Öğrenci Kodu Başlangıcı ---
+#line 1 "solution.cs"
 {student_code}
+#line default
 // --- Öğrenci Kodu Sonu ---
 
 public class DriverProgram
@@ -283,10 +266,20 @@ public class DriverProgram
     public static void Main(string[] args)
     {{
         var realOut = Console.Out;
+        using var result = new StreamWriter(
+            new FileStream(new SafeFileHandle((IntPtr)3, ownsHandle: false), FileAccess.Write),
+            new UTF8Encoding(false));
+        var nonce = Environment.GetEnvironmentVariable("EXAMIDE_NONCE");
+        void Emit(string payload)
+        {{
+            result.WriteLine(nonce);
+            result.WriteLine(payload);
+            result.Flush();
+        }}
         string input = Console.In.ReadToEnd();
         if (string.IsNullOrWhiteSpace(input))
         {{
-            realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n");
+            Emit("[]");
             return;
         }}
 
@@ -296,7 +289,7 @@ public class DriverProgram
             var doc = JsonNode.Parse(input)?.AsArray();
             if (doc == null)
             {{
-                realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n[]\\n__EXAMIDE_JSON_END__\\n");
+                Emit("[]");
                 return;
             }}
 
@@ -314,7 +307,7 @@ public class DriverProgram
                         {{ "stdout", "" }}
                     }});
                 }}
-                realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n" + JsonSerializer.Serialize(results) + "\\n__EXAMIDE_JSON_END__\\n");
+                Emit(JsonSerializer.Serialize(results));
                 return;
             }}
 
@@ -391,7 +384,7 @@ public class DriverProgram
             Console.SetOut(realOut);
         }}
 
-        realOut.WriteLine("\\n__EXAMIDE_JSON_START__\\n" + JsonSerializer.Serialize(results) + "\\n__EXAMIDE_JSON_END__\\n");
+        Emit(JsonSerializer.Serialize(results));
     }}
 }}
 """
@@ -405,8 +398,7 @@ def generate_starter_code(lang: str, function_name: str, parameters: List[Dict[s
     lang = (lang or "").lower().strip()
     if lang in ("python", "py"):
         params_str = ", ".join([p.get("name", f"param{i}") for i, p in enumerate(parameters)])
-        ret_hint = f" -> {return_type}" if return_type else ""
-        return f"def {function_name}({params_str}){ret_hint}:\n    pass\n"
+        return f'def {function_name}({params_str}):\n    raise NotImplementedError("Not implemented")\n'
 
     elif lang in ("cpp", "c++", "c"):
         cpp_ret = _map_cpp_type(return_type) if return_type else "void"
@@ -419,17 +411,18 @@ def generate_starter_code(lang: str, function_name: str, parameters: List[Dict[s
         return (
             f"#include <iostream>\n"
             f"#include <vector>\n"
-            f"#include <string>\n\n"
+            f"#include <string>\n"
+            f"#include <stdexcept>\n\n"
             f"{cpp_ret} {function_name}({params_str}) {{\n"
-            f"    // Kodunuzu buraya yazın\n"
+            f'    throw std::logic_error("Not implemented");\n'
             f"}}\n"
         )
 
     elif lang in ("csharp", "c#", "cs"):
-        cs_ret = return_type or "void"
+        cs_ret = _map_csharp_type(return_type or "void")
         cs_params = []
         for i, p in enumerate(parameters):
-            p_type = p.get("type", "int")
+            p_type = _map_csharp_type(p.get("type", "int"))
             p_name = p.get("name", f"param{i}")
             cs_params.append(f"{p_type} {p_name}")
         params_str = ", ".join(cs_params)
@@ -440,9 +433,20 @@ def generate_starter_code(lang: str, function_name: str, parameters: List[Dict[s
             f"{{\n"
             f"    public static {cs_ret} {function_name}({params_str})\n"
             f"    {{\n"
-            f"        // Kodunuzu buraya yazın\n"
+            f"        throw new NotImplementedException();\n"
             f"    }}\n"
             f"}}\n"
         )
 
     return ""
+
+
+def _map_csharp_type(name: str) -> str:
+    name = name.strip()
+    lowered = name.lower()
+    if lowered.endswith("[]"):
+        return _map_csharp_type(name[:-2]) + "[]"
+    for prefix in ("list<", "vector<", "std::vector<"):
+        if lowered.startswith(prefix) and lowered.endswith(">"):
+            return f"List<{_map_csharp_type(name[len(prefix):-1])}>"
+    return {"boolean": "bool", "str": "string"}.get(lowered, name)

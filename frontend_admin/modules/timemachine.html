@@ -1,6 +1,6 @@
         <!-- TimeMachine Sekmesi (Accordion) -->
         <div class="accordion-panel tm-tab-panel" id="tmTabPanel">
-            <div class="accordion-header" onclick="toggleAccordion('tmTabPanel')">
+            <div class="accordion-header" data-click="toggleAccordion" data-value="tmTabPanel">
                 <div class="accordion-title tm-tab-title">
                     <i class="bi bi-clock-history"></i>
                     TimeMachine — Kesintisiz Yedekleme
@@ -44,15 +44,16 @@
                     </div>
                 </div>
                 <div class="tm-action-row">
-                    <button class="btn-tm-action btn-tm-restore" onclick="tmLoadRestore()" title="Sunucu kapandıysa önceki sınavı ve öğrencileri geri yükler">
+                    <button class="btn-tm-action btn-tm-restore" data-click="tmResumeExam" title="Sunucu kapandıysa önceki sınavı ve öğrencileri geri yükler">
                         <i class="bi bi-arrow-counterclockwise"></i> Önceki Sınavı Geri Yükle
                     </button>
-                    <button class="btn-tm-action btn-tm-refresh" onclick="tmRefreshStats()" title="Aşağıdaki istatistikleri günceller">
+                    <button class="btn-tm-action btn-tm-refresh" data-click="tmRefreshStats" title="Aşağıdaki istatistikleri günceller">
                         <i class="bi bi-arrow-clockwise"></i> Durumu Yenile
                     </button>
-                    <button class="btn-tm-action btn-tm-reset" onclick="tmConfirmReset()" title="Tüm yedek verilerini siler — yeni sınav öncesi kullanın">
-                        <i class="bi bi-trash3"></i> Tüm Yedekleri Sil
+                    <button class="btn-tm-action btn-tm-reset" data-click="tmConfirmReset" title="Veritabanı kayıtlarını ve JSONL geçmişini siler">
+                        <i class="bi bi-trash3"></i> Tüm Sınav Kayıtlarını Sil
                     </button>
                 </div>
+                <p class="small" id="tmLastBackup" hidden></p>
             </div>
         </div>

@@ -22,10 +22,13 @@
            JSON Schema Validator
         ───────────────────────────────────── */
         function validateExamJson(data) {
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                return ['Sınav dosyası bir JSON nesnesi içermelidir.'];
+            }
             const errors = [];
 
             // Üst düzey zorunlu alanlar
-            const topRequired = ['name', 'description', 'time', 'language', 'questions'];
+            const topRequired = ['time', 'language', 'questions'];
             for (const field of topRequired) {
                 if (data[field] === undefined || data[field] === null || data[field] === '') {
                     errors.push(`Üst seviye alan eksik veya boş: "${field}"`);
@@ -45,38 +48,31 @@
                         const q = data.questions[qKey];
                         const qLabel = `Soru "${qKey}"`;
 
-                        if (!q || typeof q !== 'object') {
+                        if (!q || typeof q !== 'object' || Array.isArray(q)) {
                             errors.push(`${qLabel}: geçersiz yapı.`);
                             return;
                         }
 
-                        const qRequired = ['title', 'description', 'test-cases', 'run-time-limit', 'memory-limit', 'points'];
-                        for (const f of qRequired) {
-                            if (q[f] === undefined || q[f] === null) {
-                                errors.push(`${qLabel}: "${f}" alanı eksik.`);
-                            }
-                        }
-
+                        const reference = typeof q.reference_solution === 'string' && q.reference_solution.trim();
                         // test-cases kontrolü
                         if (q['test-cases'] !== undefined) {
                             if (!Array.isArray(q['test-cases'])) {
                                 errors.push(`${qLabel}: "test-cases" bir dizi (array) olmalıdır.`);
-                            } else if (q['test-cases'].length === 0) {
-                                errors.push(`${qLabel}: "test-cases" en az 1 test durumu içermelidir.`);
                             } else {
                                 q['test-cases'].forEach((tc, idx) => {
+                                    if (!tc || typeof tc !== 'object' || Array.isArray(tc)) {
+                                        errors.push(`${qLabel} test-case[${idx}]: geçersiz yapı.`);
+                                        return;
+                                    }
                                     if (tc.input === undefined) errors.push(`${qLabel} test-case[${idx}]: "input" alanı eksik.`);
-                                    if (tc.output === undefined && tc.expected === undefined) {
-                                        errors.push(`${qLabel} test-case[${idx}]: "output" veya "expected" alanı eksik.`);
+                                    if (tc.output === undefined && tc.expected === undefined && !reference) {
+                                        errors.push(`${qLabel} test-case[${idx}]: beklenen çıktı veya referans çözüm gerekli.`);
                                     }
                                 });
                             }
                         }
 
                         // Sayısal alan kontrolleri
-                        if (q['run-time-limit'] !== undefined && typeof q['run-time-limit'] !== 'number') {
-                            errors.push(`${qLabel}: "run-time-limit" sayısal bir değer olmalıdır.`);
-                        }
                         if (q['memory-limit'] !== undefined && typeof q['memory-limit'] !== 'number') {
                             errors.push(`${qLabel}: "memory-limit" sayısal bir değer olmalıdır.`);
                         }
@@ -86,7 +82,7 @@
 
                         // Fonksiyon tabanlı alan kontrolleri
                         if (q.function_name !== undefined) {
-                            if (typeof q.function_name !== 'string' || !q.function_name.trim()) {
+                            if (typeof q.function_name !== 'string') {
                                 errors.push(`${qLabel}: "function_name" geçerli bir metin olmalıdır.`);
                             }
                         }
@@ -115,9 +111,11 @@
             document.getElementById('jsonErrorSubtitle').textContent =
                 `"${filename}" dosyası beklenen şemaya uymuyor. Lütfen aşağıdaki hataları giderin.`;
             const list = document.getElementById('jsonErrorList');
-            list.innerHTML = errors.map(err =>
-                `<li><i class="bi bi-dot"></i>${err}</li>`
-            ).join('');
+            list.replaceChildren(...errors.map(error => {
+                const item = document.createElement('li');
+                item.textContent = error;
+                return item;
+            }));
             document.getElementById('jsonErrorOverlay').classList.add('visible');
         }
 
@@ -146,10 +144,9 @@
                     }
 
                     const questions = data.questions;
-                    questionCount = Object.keys(questions).length;
+                    const questionCount = Object.keys(questions).length;
 
                     loadedFile = { name: file.name, data, questions };
-                    jsonLoaded = true;
 
                     // Show file indicator
                     document.getElementById('fileLoaded').classList.add('visible');
@@ -169,19 +166,13 @@
             reader.readAsText(file);
         }
 
-        function removeFile() {
-            if (examState === 'running' || examState === 'paused') {
-                showToast('Sınav devam ederken dosya kaldırılamaz.', 'warning');
-                return;
-            }
-            jsonLoaded = false;
+        function removeFile(notify = true) {
             loadedFile = null;
-            questionCount = 0;
             document.getElementById('fileLoaded').classList.remove('visible');
             document.getElementById('jsonFileInput').value = '';
             document.getElementById('questionsInfo').style.display = 'none';
             updateButtons();
-            showToast('Dosya kaldırıldı.', 'info');
+            if (notify) showToast('Dosya kaldırıldı.', 'info');
         }
 
 

@@ -6,13 +6,12 @@
             </div>
             <div class="modal-confirm-title">Emin misiniz?</div>
             <div class="modal-confirm-desc">
-                Yeni sınav başlatmak, önceki sınavın <strong>tüm verilerini silecektir</strong>:
-                öğrenci kayıtları, kod geçmişi ve snapshot'lar kalıcı olarak silinir.
+                Önceki sınav kapatılır ve son kayıtlar değerlendirmeye alınır.
             </div>
             <div class="modal-confirm-actions">
-                <button class="btn-modal-cancel" onclick="tmCloseNewExamModal()">Geri Dön</button>
-                <button class="btn-modal-confirm" onclick="tmConfirmNewExam()">
-                    <i class="bi bi-trash3-fill"></i> Evet, Yeni Sınav
+                <button class="btn-modal-cancel" data-click="tmCloseNewExamModal">Geri Dön</button>
+                <button class="btn-modal-confirm" data-click="tmConfirmNewExam">
+                    <i class="bi bi-stop-fill"></i> Önceki Sınavı Kapat
                 </button>
             </div>
         </div>

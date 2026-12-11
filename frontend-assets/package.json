@@ -1,0 +1,11 @@
+{
+  "name": "examide-frontend-assets",
+  "private": true,
+  "scripts": {"build": "node build.mjs"},
+  "dependencies": {
+    "bootstrap": "5.3.2",
+    "bootstrap-icons": "1.11.2",
+    "monaco-editor": "0.45.0",
+    "@popperjs/core": "2.11.8"
+  }
+}

@@ -9,15 +9,28 @@
             <div class="page-subtitle">Yeni bir sınav dosyası oluşturun, soruları ve test senaryolarını yapılandırın</div>
         </div>
         <div class="header-actions" style="margin-top: 10px;">
-            <button class="btn btn-primary" onclick="generateExamJson()" style="background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%); border: none; padding: 10px 20px; font-weight: 500; box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);">
+            <button class="btn btn-primary" data-click="generateExamJson" style="background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%); border: none; padding: 10px 20px; font-weight: 500; box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);">
                 <i class="bi bi-download"></i> JSON Oluştur ve İndir
             </button>
         </div>
     </div>
 
+    <details class="accordion-panel" open>
+        <summary>Gelişmiş sınav JSON'u</summary>
+        <div class="p-3">
+            <label for="builderJsonFile" class="form-label">Mevcut sınav dosyasını aç</label>
+            <input id="builderJsonFile" type="file" class="form-control mb-2" accept=".json,application/json">
+            <label for="builderJson" class="form-label">Soru kimlikleri, havuzlar, değişkenler ve referans çözümler</label>
+            <textarea id="builderJson" rows="12" class="form-control font-monospace mb-2" spellcheck="false"></textarea>
+            <button class="btn btn-outline-primary" data-click="downloadBuilderJson">Düzenlenen JSON'u indir</button>
+            <button class="btn btn-outline-primary" data-click="checkBuilderReferences">Referans çözümleri dene</button>
+            <p id="builderReferenceStatus" role="status" class="mt-2"></p>
+        </div>
+    </details>
+
     <!-- Exam General Info -->
     <div class="accordion-panel open" id="panelGeneralInfo">
-        <div class="accordion-header" style="cursor: pointer;" onclick="toggleAccordion('panelGeneralInfo')">
+        <div class="accordion-header" style="cursor: pointer;" data-click="toggleAccordion" data-value="panelGeneralInfo">
             <div class="accordion-title">
                 <i class="bi bi-info-circle"></i> Genel Sınav Bilgileri
             </div>
@@ -64,7 +77,7 @@
 
     <!-- Add Question Button -->
     <div style="margin-top: 20px; text-align: center; margin-bottom: 50px;">
-        <button class="btn btn-outline-primary" onclick="addQuestionCard()" style="width: 100%; padding: 15px; border: 2px dashed var(--accent-primary); background: transparent; color: var(--accent-primary); font-weight: 500; transition: all 0.2s;" onmouseover="this.style.background='rgba(59,130,246,0.1)'" onmouseout="this.style.background='transparent'">
+        <button class="btn btn-outline-primary" data-click="addQuestionCard" style="width: 100%; padding: 15px; border: 2px dashed var(--accent-primary); background: transparent; color: var(--accent-primary); font-weight: 500; transition: all 0.2s;">
             <i class="bi bi-plus-circle-fill"></i> Yeni Soru Ekle
         </button>
     </div>

@@ -16,7 +16,7 @@
                 // Eğer bu tarayıcı sekmesinde zaten karar verildiyse overlay gösterme
                 if (sessionStorage.getItem('tm_resolved') === 'true') return;
 
-                if (data.has_session) {
+                if (data.has_session && ['running', 'paused'].includes(data.session_state)) {
                     const overlay = document.getElementById('tmStartupOverlay');
                     const infoEl  = document.getElementById('tmStartupInfo');
                     const sc      = data.student_count || 0;
@@ -24,10 +24,10 @@
                     const state   = data.session_state || 'idle';
                     const stateLabels = { idle: 'Beklemede', running: 'Devam Ediyor', paused: 'Duraklatılmış', ended: 'Sona Ermiş' };
                     const startAt = data.started_at ? new Date(data.started_at).toLocaleString('tr-TR') : '—';
-                    infoEl.innerHTML = `
-                        <strong>${stateLabels[state] || state}</strong> · ${sc} öğrenci · ${snap} snapshot<br>
-                        Başlangıç: ${startAt}
-                    `;
+                    const badge = document.createElement('strong');
+                    badge.textContent = stateLabels[state] || state;
+                    infoEl.replaceChildren(badge, ` · ${sc} öğrenci · ${snap} snapshot`,
+                                           document.createElement('br'), 'Başlangıç: ' + startAt);
                     overlay.classList.add('visible');
                 }
             } catch(e) {
@@ -65,24 +65,14 @@
             document.getElementById('tmNewExamOverlay').classList.remove('visible');
         }
 
-        /** Kullanıcı "Evet, Yeni Sınav" dedi → DB + geçmiş temizle */
+        /** Önceki oturumu kapatır ve yeni sınav için hazırlık panelini açar. */
         async function tmConfirmNewExam() {
             tmCloseNewExamModal();
+            if (!await applyExamAction('end_exam')) return;
             sessionStorage.setItem('tm_resolved', 'true');
             document.getElementById('tmStartupOverlay').classList.remove('visible');
-            try {
-                const res = await fetch('/api/admin/timemachine/full_reset', { method: 'POST' });
-                const data = await res.json();
-                if (data.status === 'full_reset') {
-                    showToast('🗑️ Eski veriler silindi — yeni sınav hazır!', 'success');
-                    tmRefreshStats();
-                    setTimeout(() => location.reload(), 1000);
-                } else {
-                    showToast('❌ Sıfırlama hatası: ' + (data.error || '?'), 'danger');
-                }
-            } catch(e) {
-                showToast('❌ Bağlantı hatası', 'danger');
-            }
+            showToast('Önceki sınav kapatıldı. Son kayıtlar alındıktan sonra yeni sınavı başlatabilirsiniz.', 'success');
+            tmRefreshStats();
         }
 
 
@@ -108,6 +98,9 @@
             document.getElementById('tmStateVal').textContent    = stateMap[data.session_state] || data.session_state || '—';
             document.getElementById('tmStudentCount').textContent = data.student_count ?? '—';
             document.getElementById('tmSnapshotCount').textContent = data.snapshot_count ?? '—';
+            const backup = document.getElementById('tmLastBackup');
+            backup.hidden = !data.last_backup_at;
+            if (data.last_backup_at) backup.textContent = 'Son doğrulanmış yedek ' + new Date(data.last_backup_at).toLocaleString('tr-TR');
             document.getElementById('tmExamId').textContent      = data.exam_id || '—';
             document.getElementById('tmLastUpdate').textContent  = 'Son güncelleme: ' + new Date().toLocaleTimeString('tr-TR');
 
@@ -127,13 +120,14 @@
 
         /** DB'yi sıfırla — önce confirm modal */
         function tmConfirmReset() {
-            if (!confirm('TimeMachine veritabanını sıfırlamak istediğinizden emin misiniz?\nTüm snapshot ve öğrenci verileri silinir!')) return;
+            if (!confirm('Tüm oturum kayıtları, notlar, öğrenci listeleri ve kod geçmişi silinsin mi?')) return;
             fetch('/api/admin/timemachine/full_reset', { method: 'POST' })
                 .then(r => r.json())
                 .then(data => {
                     if (data.status === 'full_reset') {
                         showToast('🗑️ TimeMachine DB ve geçmiş sıfırlandı', 'success');
                         tmRefreshStats();
+                        restoreExamState();
                     } else {
                         showToast('❌ Sıfırlama hatası: ' + (data.error||'?'), 'danger');
                     }

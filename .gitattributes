@@ -1,0 +1,2 @@
+grader/*.sh text eol=lf
+bin/examide text eol=lf

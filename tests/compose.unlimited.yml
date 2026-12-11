@@ -1,0 +1,5 @@
+# Apply after compose.smoke.yml on the dedicated synthetic benchmark stack.
+services:
+  nginx:
+    volumes:
+      - ./tests/nginx-unlimited.conf:/etc/nginx/rate-limit.conf:ro

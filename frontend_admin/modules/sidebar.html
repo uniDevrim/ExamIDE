@@ -1,13 +1,16 @@
         <!-- Sidebar -->
         <aside class="admin-sidebar">
             <div class="sidebar-menu">
-                <a href="#" class="sidebar-item active" id="menuDashboard" onclick="switchView('dashboardView', this)">
+                <a href="#" class="sidebar-item active" id="menuDashboard" data-click="switchView" data-value="dashboardView">
                     <i class="bi bi-sliders2"></i>
                     Sınav Kontrolü
                 </a>
-                <a href="#" class="sidebar-item" id="menuBuilder" onclick="switchView('builderView', this)">
+                <a href="#" class="sidebar-item" id="menuBuilder" data-click="switchView" data-value="builderView">
                     <i class="bi bi-plus-circle"></i>
                     Sınav Oluşturma
+                </a>
+                <a href="/api/admin/metrics" target="_blank" rel="noopener" class="sidebar-item">
+                    <i class="bi bi-speedometer2"></i> Ölçümler
                 </a>
                 
                 <div style="flex: 1;"></div>

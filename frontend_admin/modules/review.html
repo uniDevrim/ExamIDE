@@ -1,0 +1,39 @@
+<details id="processReviewPanel" class="accordion-panel open">
+    <summary class="accordion-header">
+        <div class="accordion-title"><i class="bi bi-journal-text"></i> Süreç İncelemesi</div>
+    </summary>
+    <div class="accordion-body">
+        <form id="reviewThresholdsForm" class="row gy-2 align-items-end mb-3">
+            <div class="col-auto">
+                <label class="form-label" for="reviewBlockSize">Ani ekleme eşiği (karakter)</label>
+                <input id="reviewBlockSize" class="form-control form-control-sm" type="number"
+                       min="20" max="5000" step="1" required>
+            </div>
+            <div class="col-auto">
+                <label class="form-label" for="reviewRate">Yazma hızı eşiği (karakter/dakika)</label>
+                <input id="reviewRate" class="form-control form-control-sm" type="number"
+                       min="60" max="20000" step="1" required>
+            </div>
+            <div class="col-auto"><button id="saveReviewThresholds" class="btn btn-sm btn-primary" disabled>Eşikleri kaydet</button></div>
+        </form>
+        <div class="d-flex align-items-center gap-2 mb-2">
+            <label for="reviewSort">Sırala</label>
+            <select id="reviewSort" class="form-select form-select-sm w-auto">
+                <option value="priority">İnceleme önceliği</option>
+                <option value="flags_count">Toplam olay</option>
+                <option value="focus_away_seconds">Odak dışı süre</option>
+                <option value="student_no">Öğrenci numarası</option>
+            </select>
+            <button id="refreshReview" class="btn btn-sm btn-outline-secondary" type="button">Yenile</button>
+        </div>
+        <p id="reviewStatus" class="small" role="status"></p>
+        <div class="table-responsive">
+            <table class="table">
+                <thead>
+                    <tr><th>Öğrenci</th><th>İnceleme önceliği</th><th>Odak dışı süre</th><th>Olaylar</th><th>Geçmiş</th></tr>
+                </thead>
+                <tbody id="reviewStudents"></tbody>
+            </table>
+        </div>
+    </div>
+</details>

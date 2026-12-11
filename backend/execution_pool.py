@@ -1,681 +1,592 @@
-import docker
-import threading
-import queue
-import time
-import base64
+"""Exam lifecycle and the durable grading queue."""
+
 import atexit
-import os
 import json
-from backend import timemachine as tm
-from backend import driver_generator
+import logging
+import os
+import random
+import secrets
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 
-DEFAULT_LANG = None  
-POOL_SIZE = 3  
-IMAGE_MAP = {
-    "python": "python:3.9-slim",
-    "cpp": "gcc:latest",
-    "csharp": "mcr.microsoft.com/dotnet/sdk:7.0"
-}
+from . import timemachine as tm
+from .driver_generator import generate_starter_code
+from .grader_transport import configured_sandbox
+from .preview_queue import PreviewQueue
+from .process_review import default_thresholds
+from .reference import needs_reference, resolve_cases
+from .sandbox import DEFAULT_RUN_MEMORY
+from .variants import (InvalidQuestion, duration_seconds, public_cases, questions_for, validate_exam,
+                       validate_question, validate_question_metadata)
 
-class WarmContainerPool:
+CLOCK_CHECKPOINT_SECONDS = 2
+
+
+class ExamManager:
     def __init__(self):
-        self.client = docker.from_env()
-        self.pools = {
-            "python": queue.Queue(maxsize=POOL_SIZE),
-            "cpp": queue.Queue(maxsize=POOL_SIZE),
-            "csharp": queue.Queue(maxsize=POOL_SIZE)
-        }
-        self.active_language = DEFAULT_LANG
-        self.running = True
-        
-        self._purge_zombies()
-        
-        self.monitor_thread = threading.Thread(target=self._maintain_pool, daemon=True)
-        self.monitor_thread.start()
-
+        self.lock = threading.RLock()
+        self.sandbox = configured_sandbox()
+        # Leave at least 16 of the Compose worker's 64 threads for exam and autosave requests.
+        previews = int(os.getenv("EXAMIDE_PREVIEW_SLOTS", "48"))
+        self.preview_slots = threading.BoundedSemaphore(max(1, min(previews, 48)))
+        self.preview_queue = PreviewQueue(self.preview_slots)
         self.students = {}
+        self.exam_state = "idle"
+        self.exam_data = {}
+        self.active_language = None
+        self.exam_started_at = None
+        self.exam_paused_at = None
+        self.exam_ended_at = None
+        self.exam_total_paused_secs = 0.0
+        self.extra_seconds = {}
+        self.student_cutoffs = {}
+        self.student_final_elapsed = {}
+        self.queued_cutoffs = set()
+        self.last_running_at = None
+        self.auto_pause_on_restart = os.getenv("EXAMIDE_AUTO_PAUSE_ON_RESTART") == "1"
+        self.pending_close = False
+        self.save_grace = max(0, min(60, int(os.getenv("EXAMIDE_SAVE_GRACE_SECONDS", "15"))))
+        self.question_cache = {}
+        self.status_question_cache = {}
+        self.stop = threading.Event()
+        self.workers = []
+        self.backup_directory = os.getenv("EXAMIDE_BACKUP_DIR", "")
+        self.last_backup_at = None
 
-        # Exam state
-        self.exam_state            = "idle"   # idle | running | paused | ended
-        self.exam_data             = {}       # yüklenen JSON verisi
-        self.exam_started_at       = None     # datetime — sınav başladığında
-        self.exam_paused_at        = None     # datetime — son duraklama anı
-        self.exam_total_paused_secs = 0.0    # toplam duraklatılan süre (saniye)
+    def initialize(self):
+        with self.lock:
+            tm.init_db()
+            self.restore()
+            if self.auto_pause_on_restart and self.exam_state == "running" and self.remaining_seconds() >= 0:
+                checkpoint = self.last_running_at or datetime.now(timezone.utc)
+                if checkpoint and checkpoint < self.deadline():
+                    self.capture_student_cutoffs(checkpoint)
+                    self.set_exam_state("paused", changed_at=checkpoint)
 
-        # ── TimeMachine: DB başlat, her açılışta temiz slate ──────────────
-        tm.init_db()
-        self._reset_db()
-        # ────────────────────────────────────────────────────────────────
+    def launch_workers(self):
+        with self.lock:
+            if not self.workers:
+                self.sandbox.start()
+                capacity = max(1, int(os.getenv("EXAMIDE_EXECUTION_SLOTS", "4")))
+                count = max(1, min(capacity, int(os.getenv("EXAMIDE_GRADING_WORKERS", str(capacity)))))
+                for _ in range(count):
+                    worker = threading.Thread(target=self.process_grades, daemon=True)
+                    self.workers.append(worker)
+                    worker.start()
+                if self.backup_directory:
+                    thread = threading.Thread(target=self.backup_during_exam, daemon=True)
+                    self.workers.append(thread)
+                    thread.start()
+                atexit.register(self.shutdown)
 
-        atexit.register(self.shutdown)
+    def backup_during_exam(self):
+        while not self.stop.wait(60):
+            with self.lock:
+                active = self.exam_state in {"running", "paused"} or self.pending_close
+            if active:
+                try:
+                    self.last_backup_at = tm.backup_database(self.backup_directory)
+                except (sqlite3.Error, OSError):
+                    logging.exception("Could not back up the exam database")
+
+    @property
+    def exam_id(self):
+        return self.exam_data.get("exam_id", "exam_001")
+
+    def restore(self):
+        with self.lock:
+            saved = tm.load_exam_session() or {}
+            self.exam_state = saved.get("state", "idle")
+            self.exam_data = json.loads(saved.get("exam_data_json") or "{}")
+            self.active_language = saved.get("language")
+            started = saved.get("started_at")
+            paused = saved.get("paused_at")
+            ended = saved.get("updated_at") if self.exam_state == "ended" else None
+            self.exam_started_at = datetime.fromisoformat(started) if started else None
+            self.exam_paused_at = datetime.fromisoformat(paused) if paused else None
+            self.exam_ended_at = datetime.fromisoformat(ended) if ended else None
+            self.exam_total_paused_secs = saved.get("total_paused_secs", 0)
+            self.pending_close = bool(saved.get("pending_close"))
+            self.last_running_at = datetime.fromisoformat(saved["last_running_at"]) if saved.get("last_running_at") else None
+            clock_rows = tm.load_exam_clock(self.exam_id) if saved else []
+            self.extra_seconds = {row["student_no"]: row["extra_seconds"] for row in clock_rows if row["extra_seconds"]}
+            self.student_cutoffs = {row["student_no"]: datetime.fromisoformat(row["closed_at"])
+                                    for row in clock_rows if row["closed_at"]}
+            self.student_final_elapsed = {row["student_no"]: row["closed_elapsed"]
+                                          for row in clock_rows if row["closed_elapsed"] is not None}
+            self.queued_cutoffs.clear()
+            self.question_cache.clear()
+            self.status_question_cache.clear()
+            self.students = {row["student_no"]: {
+                "no": row["student_no"], "ad": row["ad"], "soyad": row["soyad"],
+                "bolum": row["bolum"], "sinif": row["sinif"], "ip": row["ip"],
+                "question": row["current_q"], "timestamp": row["last_seen"],
+            } for row in tm.load_all_students(self.exam_id)} if saved else {}
 
     def add_student(self, student_id, data, ip=None):
-        """Add or update student record.
+        with self.lock:
+            tm.save_student(self.exam_id, ip or "", student_id, data["ad"], data["soyad"], data["bolum"],
+                            data["sinif"], data.get("question", 1), data["timestamp"])
+            self.students[student_id] = {**data, "no": student_id, "ip": ip}
+            if self.exam_state in {"running", "paused"}:
+                tm.add_participant(self.exam_id, student_id)
+                self.students[student_id]["participant_in"] = self.exam_id
 
-        student_id is the unique identifier for the student (ogrenci_no).
-        ip is optional but helps show real client address in the admin UI.
-        """
-        if ip is not None:
-            data['ip'] = ip
-        self.students[student_id] = data
-        # TimeMachine: DB'ye yaz
-        tm.save_student(
-            ip=ip or student_id,          # ip yoksa okul no'yu fallback olarak kullan
-            student_no=data.get('no', ''),
-            ad=data.get('ad', ''),
-            soyad=data.get('soyad', ''),
-            bolum=data.get('bolum'),
-            sinif=data.get('sinif'),
-            current_q=data.get('question', 1),
-            last_seen=data.get('timestamp'),
+    def touch_student(self, student_id, ip):
+        with self.lock:
+            if student_id not in self.students:
+                return
+            self.refresh_state()
+            current = self.students[student_id]
+            now = datetime.now(timezone.utc)
+            last = current.get("timestamp")
+            recent = last and (now - datetime.fromisoformat(last)).total_seconds() < 10
+            if not recent or current["ip"] != ip:
+                if current["ip"] != ip and self.exam_state in {"running", "paused"}:
+                    tm.record_event(self.exam_id, student_id, None, "ip_change")
+                tm.update_student_last_seen(self.exam_id, student_id, now.isoformat(), ip)
+                current.update(timestamp=now.isoformat(), ip=ip)
+            if self.exam_state in {"running", "paused"} and current.get("participant_in") != self.exam_id:
+                tm.add_participant(self.exam_id, student_id)
+                current["participant_in"] = self.exam_id
+
+    def visit_question(self, student, question):
+        with self.lock:
+            data = self.students.get(student)
+            if data and data["question"] != question:
+                tm.update_student_question(self.exam_id, student, question, data["timestamp"])
+                data["question"] = question
+
+    def start_exam(self, exam, language):
+        exam = {**exam, "language": language, "exam_id": exam.get("exam_id", "exam_001")}
+        validate_exam(exam, language)
+        self.check_references(exam, language)
+        exam["_variant_seed"] = secrets.token_hex(32)
+        with self.lock:
+            self.refresh_state()
+            if self.pending_close:
+                raise ValueError("Önceki sınavın son kayıtları alınıyor. Birkaç saniye sonra tekrar deneyin.")
+            if self.exam_state in {"running", "paused"}:
+                raise ValueError("An exam is already active")
+            if self.exam_state == "ended" and self.exam_id == exam["exam_id"]:
+                raise ValueError("Use a new exam ID for each sitting")
+            now = datetime.now(timezone.utc)
+            try:
+                tm.save_exam_session(exam["exam_id"], "running", language, json.dumps(exam),
+                                     now, None, 0, new_exam=True, changed_at=now,
+                                     review_thresholds=default_thresholds())
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("Use a new exam ID for each sitting") from exc
+            self.exam_state = "running"
+            self.exam_data = exam
+            self.active_language = language
+            self.exam_started_at = now
+            self.exam_paused_at = None
+            self.exam_ended_at = None
+            self.exam_total_paused_secs = 0
+            self.extra_seconds.clear()
+            self.student_cutoffs.clear()
+            self.student_final_elapsed.clear()
+            self.queued_cutoffs.clear()
+            self.last_running_at = now
+            self.students.clear()
+            self.question_cache.clear()
+            self.status_question_cache.clear()
+
+    def check_references(self, exam, language, only=None):
+        # Dry-run one generated input per authored reference before starting the clock.
+        sample = {"questions": {key: {field: value for field, value in question.items()
+                                      if field not in {"hidden_case_count", "shuffle_tests"}}
+                                for key, question in exam["questions"].items()}}
+        for key, question in questions_for(sample, "dry-run", exam.get("exam_id", "exam_001")).items():
+            if only is not None and key != only:
+                continue
+            if "reference_solution" in question:
+                cases = question.get("test-cases", [])
+                case = next((case for case in cases if needs_reference(case)), next(iter(cases), None))
+                if case is not None:
+                    resolve_cases(self.sandbox, exam.get("exam_id", "exam_001"), key, language, question,
+                                  [{"input": case["input"]}])
+
+    def set_exam_state(self, state, *, changed_at=None):
+        with self.lock:
+            allowed = {"running": {"paused", "ended"}, "paused": {"running", "ended"}}
+            if state not in allowed.get(self.exam_state, ()):
+                raise ValueError("Invalid exam transition")
+            now = changed_at or datetime.now(timezone.utc)
+            paused_at = self.exam_paused_at
+            total_paused = self.exam_total_paused_secs
+            pending_close = state == "ended"
+            if state == "paused":
+                paused_at = now
+            elif paused_at:
+                if pending_close:
+                    now = paused_at
+                else:
+                    total_paused += (now - paused_at).total_seconds()
+                paused_at = None
+            tm.save_exam_session(
+                self.exam_id, state, self.active_language, json.dumps(self.exam_data),
+                self.exam_started_at, paused_at, total_paused, changed_at=now,
+                pending_close=pending_close,
+            )
+            self.exam_state = state
+            self.exam_paused_at = paused_at
+            self.exam_ended_at = now if state == "ended" else None
+            self.exam_total_paused_secs = total_paused
+            self.pending_close = pending_close
+            self.last_running_at = now if state == "running" else None
+            self.finalize_close(datetime.now(timezone.utc))
+
+    def extend_time(self, exam_id, student, seconds):
+        with self.lock:
+            self.refresh_state()
+            if exam_id != self.exam_id or self.exam_state not in {"running", "paused"}:
+                raise ValueError("Etkin sınav oturumu değişti veya kapandı.")
+            if student is not None:
+                if not tm.roster_student(exam_id, student):
+                    raise LookupError("Öğrenci sınav listesinde bulunamadı.")
+                if self.student_state(student) == "ended" or tm.grade_result(exam_id, student) is not None:
+                    raise ValueError("Öğrencinin süresi doldu veya cevapları teslim edildi.")
+            key = student or ""
+            totals = {**self.extra_seconds, key: self.extra_seconds.get(key, 0) + seconds}
+            latest_budget = duration_seconds(self.exam_data["time"]) + totals.get("", 0) + max(
+                (amount for target, amount in totals.items() if target), default=0,
+            )
+            if latest_budget > 86400:
+                raise ValueError("Toplam sınav süresi 24 saati aşamaz.")
+            tm.extend_exam_clock(self.exam_id, student, seconds)
+            self.extra_seconds = totals
+            return totals[key]
+
+    def budget(self, student=None):
+        if student is None:
+            individual = max((seconds for target, seconds in self.extra_seconds.items() if target), default=0)
+        else:
+            individual = self.extra_seconds.get(student, 0) if student else 0
+        return duration_seconds(self.exam_data["time"]) + self.extra_seconds.get("", 0) + individual
+
+    def student_state(self, student):
+        if student is not None and self.exam_state in {"running", "paused"} and (
+            student in self.student_cutoffs or self.remaining_seconds(student) == 0
+        ):
+            return "ended"
+        return self.exam_state
+
+    def save_cutoff(self, student):
+        if student in self.student_cutoffs:
+            return self.student_cutoffs[student]
+        cutoff = self.exam_paused_at or (self.exam_ended_at if self.pending_close else None)
+        return min(cutoff, self.deadline(student)) if cutoff and self.remaining_seconds(student) >= 0 else cutoff
+
+    def capture_student_cutoffs(self, now):
+        if not any(target for target in self.extra_seconds):
+            return
+        standard_deadline = self.deadline("")
+        if now < standard_deadline:
+            return
+        latest = self.deadline()
+        cutoffs = {}
+        for student in self.students:
+            if student not in self.student_cutoffs:
+                deadline = standard_deadline + timedelta(seconds=self.extra_seconds.get(student, 0))
+                if deadline < latest and deadline <= now:
+                    cutoffs[student] = (deadline, self.budget(student))
+        if cutoffs:
+            tm.save_student_cutoffs(self.exam_id, cutoffs)
+            for student, (deadline, elapsed) in cutoffs.items():
+                self.student_cutoffs[student] = deadline
+                self.student_final_elapsed[student] = elapsed
+
+    def draft_submissions(self, students):
+        submissions = []
+        for student in students:
+            if tm.grade_result(self.exam_id, student) is None:
+                snapshots = self.student_codes(student)
+                submissions.append((student, self.grade_work(
+                    student, {key: value["code"] for key, value in snapshots.items()},
+                )))
+        return submissions
+
+    def finalize_student_cutoffs(self, now):
+        ready = {student for student, cutoff in self.student_cutoffs.items()
+                 if student not in self.queued_cutoffs and now >= cutoff + timedelta(seconds=self.save_grace)}
+        if ready:
+            tm.queue_draft_grades(self.exam_id, self.draft_submissions(sorted(ready)))
+            self.queued_cutoffs.update(ready)
+
+    def finalize_close(self, now):
+        if not self.pending_close or now < self.exam_ended_at + timedelta(seconds=self.save_grace):
+            return
+        submissions = self.draft_submissions(tm.participants(self.exam_id))
+        tm.save_exam_session(
+            self.exam_id, "ended", self.active_language, json.dumps(self.exam_data),
+            self.exam_started_at, None, self.exam_total_paused_secs, submissions=submissions,
+            changed_at=self.exam_ended_at,
         )
-        self._persist_session()
+        self.pending_close = False
 
-    def touch_student(self, student_id, ip=None):
-        """Update the student's last-seen timestamp (and optional IP)."""
-        if student_id in self.students:
-            from datetime import datetime, timezone
-            timestamp = datetime.now(timezone.utc).isoformat()
-            self.students[student_id]['timestamp'] = timestamp
-            if ip is not None:
-                self.students[student_id]['ip'] = ip
-            tm.update_student_last_seen(student_id, timestamp, ip)
-            self._persist_session()
-
-    def get_all_students(self):
-        return self.students
-
-    def update_student_question(self, student_id, question_no):
-        if student_id in self.students:
-            self.students[student_id]['question'] = question_no
-            from datetime import datetime, timezone
-            timestamp = datetime.now(timezone.utc).isoformat()
-            self.students[student_id]['timestamp'] = timestamp
-            # TimeMachine: DB'ye yaz
-            tm.update_student_question(student_id, question_no, timestamp)
-            self._persist_session()
-
-    # ── Exam State ─────────────────────────────────────────────
-    def set_exam_data(self, data: dict):
-        """Admin JSON yükleyince çağrılır."""
-        self.exam_data = data
-        self._persist_session()
-
-    def set_exam_state(self, state: str):
-        """idle | running | paused | ended"""
-        from datetime import datetime, timezone
-        now = datetime.now(timezone.utc)
-        prev = self.exam_state
-
-        if state == "running":
-            if prev == "idle" and self.exam_started_at is None:
-                # İlk kez başlıyor
-                self.exam_started_at = now
-            elif prev == "paused" and self.exam_paused_at is not None:
-                # Resume: duraklatma süresini toplama ekle
-                paused_dur = (now - self.exam_paused_at).total_seconds()
-                self.exam_total_paused_secs += paused_dur
-                self.exam_paused_at = None
-
-        elif state == "paused" and prev == "running":
-            self.exam_paused_at = now
-
-        elif state in ("idle", "ended"):
-            # Sınav sona erdi, duraklama varsa kapat
-            if self.exam_paused_at is not None:
-                paused_dur = (now - self.exam_paused_at).total_seconds()
-                self.exam_total_paused_secs += paused_dur
-                self.exam_paused_at = None
-
-        self.exam_state = state
-        self._persist_session()
-
-    def _remaining_seconds(self) -> float:
-        """Kalan süreyi saniye cinsinden hesaplar."""
-        from datetime import datetime, timezone
-        raw_time = self.exam_data.get("time", "")
-        if not raw_time or self.exam_started_at is None:
-            return -1  # bilinmiyor
-
-        # Toplam süresi saniyeye çevir
-        total = self._parse_time_secs(str(raw_time).strip())
-        if total <= 0:
-            return -1
-
-        now = datetime.now(timezone.utc)
-        elapsed = (now - self.exam_started_at).total_seconds()
-        paused  = self.exam_total_paused_secs
-        # Hâlâ duraklatılmışsa o süreyi de çıkar
-        if self.exam_paused_at is not None:
-            paused += (now - self.exam_paused_at).total_seconds()
-
-        remaining = total - (elapsed - paused)
-        return max(remaining, 0)
-
-    @staticmethod
-    def _parse_time_secs(s: str) -> float:
-
-        if ":" in s:
-            parts = list(map(float, s.split(":")))
-            if len(parts) == 3:
-                return parts[0]*3600 + parts[1]*60 + parts[2]
-            if len(parts) == 2:
-                return parts[0]*60 + parts[1]
+    def elapsed_seconds(self, student=None):
+        if student in self.student_final_elapsed:
+            return self.student_final_elapsed[student]
+        if not self.exam_started_at:
+            return 0
+        stop_at = self.student_cutoffs.get(student) or self.exam_ended_at or self.exam_paused_at or datetime.now(timezone.utc)
+        elapsed = (stop_at - self.exam_started_at).total_seconds() - self.exam_total_paused_secs
         try:
-            n = float(s)
-            return n * 60  # sayı ise dakika kabul et
-        except ValueError:
+            return min(self.budget(student), max(0, elapsed))
+        except (ValueError, KeyError):
             return 0
 
-    def get_exam_status(self) -> dict:
-        """Client polling için durum + soru verisi döner (test case cevapları HARİÇ)."""
-        questions_safe = {}
-        raw_questions = self.exam_data.get("questions", {})
-        for key, q in raw_questions.items():
-            all_tests = q.get("test-cases", [])
-            visible_tests = all_tests[:2]
-            questions_safe[key] = {
-                "title"          : q.get("title", ""),
-                "description"    : q.get("description", ""),
-                "function_name"  : q.get("function_name", ""),
-                "parameters"     : q.get("parameters", []),
-                "return_type"    : q.get("return_type", ""),
-                "test-cases"     : visible_tests,
-                "total_tests"    : len(all_tests),
-                "run-time-limit" : q.get("run-time-limit", 5),
-                "memory-limit"   : q.get("memory-limit", 1024),
-                "points"         : q.get("points", 0),
-            }
-        exam_meta = {
-            "name"        : self.exam_data.get("name", ""),
-            "description" : self.exam_data.get("description", ""),
-            "time"        : self.exam_data.get("time", ""),
-            "language"    : self.exam_data.get("language", ""),
-            "exam_id"     : self.exam_data.get("exam_id", "exam_001")
-        } if self.exam_data else {}
-        return {
-            "state"             : self.exam_state,
-            "started_at"        : self.exam_started_at.isoformat() if self.exam_started_at else None,
-            "remaining_seconds" : self._remaining_seconds(),   # <-- kalan süre
-            "exam"              : exam_meta,
-            "questions"         : questions_safe,
-        }
-    # ────────────────────────────────────────────────────────────
-
-    # ── TimeMachine yardımcı metodları ──────────────────────────
-
-    def _persist_session(self):
-        """Mevcut exam state'ini TimeMachine DB'ye yazar."""
+    def remaining_seconds(self, student=None):
+        if not self.exam_started_at:
+            return -1
+        if self.exam_state == "ended" or student in self.student_cutoffs:
+            return 0
         try:
-            tm.save_exam_session(
-                exam_id=self.exam_data.get("exam_id", "exam_001") if self.exam_data else "exam_001",
-                state=self.exam_state,
-                language=self.active_language,
-                exam_data_json=json.dumps(self.exam_data) if self.exam_data else None,
-                started_at=self.exam_started_at,
-                paused_at=self.exam_paused_at,
-                total_paused_secs=self.exam_total_paused_secs,
-            )
-        except Exception as e:
-            print(f"[TimeMachine] _persist_session hatası: {e}")
+            total = self.budget(student)
+        except (ValueError, KeyError):
+            return -1
+        return max(0, total - self.elapsed_seconds(student))
 
-    def _reset_db(self):
-        """
-        Sunucu her başladığında DB'yi sıfırlar.
-        Öğrenci listesi ve sınav state'i temizlenir.
-        """
+    def deadline(self, student=None):
+        return self.exam_started_at + timedelta(
+            seconds=self.budget(student) + self.exam_total_paused_secs,
+        )
+
+    def refresh_state(self):
+        with self.lock:
+            now = datetime.now(timezone.utc)
+            if self.exam_state == "running" and self.remaining_seconds() >= 0:
+                self.capture_student_cutoffs(now)
+                deadline = self.deadline()
+                if now >= deadline:
+                    self.set_exam_state("ended", changed_at=deadline)
+                elif self.auto_pause_on_restart and (
+                    not self.last_running_at or (now - self.last_running_at).total_seconds() >= CLOCK_CHECKPOINT_SECONDS
+                ):
+                    tm.mark_exam_running(self.exam_id, now)
+                    self.last_running_at = now
+            self.finalize_student_cutoffs(now)
+            self.finalize_close(now)
+
+    def student_questions(self, student):
+        if student in self.question_cache:
+            return self.question_cache[student]
+        seed = self.exam_data.get("_variant_seed", self.exam_id)
         try:
-            tm.reset_db()
-            print("[TimeMachine] 🔄 DB sıfırlandı — temiz başlangıç.")
-        except Exception as e:
-            print(f"[TimeMachine] _reset_db hatası: {e}")
+            questions = tm.variant_assignment(self.exam_id, student)
+            if questions is None:
+                questions = questions_for(self.exam_data, student, seed)
+                if self.exam_state != "idle":
+                    if self.exam_data.get("shuffle_questions"):
+                        order = list(questions)
+                        random.Random(f"{seed}:{student}").shuffle(order)
+                        questions = {key: questions[key] for key in order}
+                    questions = tm.save_variant_assignment(self.exam_id, student, questions)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise InvalidQuestion("A question variant could not be resolved") from exc
+        self.question_cache[student] = questions
+        return questions
 
-    def _restore_from_db(self):
-        """
-        Uygulama başlangıcında DB'den önceki state'i yükler.
-        Elektrik kesintisi / restart sonrası kurtarma buradan olur.
-        """
-        try:
-            session = tm.load_exam_session()
-            if session:
-                from datetime import datetime, timezone
-                def parse_dt(s):
-                    if not s:
-                        return None
-                    try:
-                        return datetime.fromisoformat(s)
-                    except Exception:
-                        return None
+    def student_question_keys(self, student):
+        if self.exam_data.get("question_pools"):
+            return self.student_questions(student)
+        return self.exam_data.get("questions", {})
 
-                self.exam_state            = session["state"]
-                self.active_language       = session.get("language")
-                self.exam_total_paused_secs = float(session.get("total_paused_secs") or 0.0)
-                self.exam_started_at       = parse_dt(session.get("started_at"))
-                self.exam_paused_at        = parse_dt(session.get("paused_at"))
+    def student_codes(self, student):
+        codes = tm.load_student_codes(student, self.exam_id)
+        if self.exam_data.get("question_pools"):
+            assigned = {"q" + key for key in self.student_question_keys(student)}
+            return {key: code for key, code in codes.items() if key in assigned}
+        return codes
 
-                raw_json = session.get("exam_data_json")
-                if raw_json:
-                    self.exam_data = json.loads(raw_json)
-
-                print(f"[TimeMachine] ✅ State kurtarıldı → state={self.exam_state}, "
-                      f"lang={self.active_language}, paused_secs={self.exam_total_paused_secs:.1f}")
-
-            # Öğrencileri de yükle
-            students = tm.load_all_students()
-            for s in students:
-                student_no = s.get("student_no", "")
-                self.students[student_no] = {
-                    "no":        student_no,
-                    "ad":        s.get("ad", ""),
-                    "soyad":     s.get("soyad", ""),
-                    "bolum":     s.get("bolum"),
-                    "sinif":     s.get("sinif"),
-                    "question":  s.get("current_q", 1),
-                    "timestamp": s.get("last_seen", ""),
-                    "ip":        s.get("ip", ""),
-                }
-            if students:
-                print(f"[TimeMachine] ✅ {len(students)} öğrenci kurtarıldı.")
-
-        except Exception as e:
-            print(f"[TimeMachine] _restore_from_db hatası: {e}")
-
-    # ────────────────────────────────────────────────────────────
-
-    def run_grader_container(self, student_code, language, exam_id=None):
-        print(f"[+] Grader başlatılıyor... Dil: {language}")
-        
-        image_name = "exam-grader-iso" 
-        network_name = os.getenv("DOCKER_NETWORK_NAME", "examide_internal-network")
-
-        try:
-            container = self.client.containers.run(
-                image=image_name,
-                command=["python", "grade.py", student_code], 
-                detach=True,
-                network=network_name, 
-                environment={
-                    "BACKEND_URL": "http://backend:5000", 
-                    "LANGUAGE": language,
-                    "EXAM_ID": str(exam_id) if exam_id else "unknown"
-                },
-                remove=True
-            )
-            return {"status": "success", "container_id": container.id}
-
-        except Exception as e:
-            print(f"[-] Grader Başlatma Hatası: {e}")
-            return {"status": "error", "message": str(e)}
-
-    def run_with_stdin(self, code: str, lang: str, stdin_input: str, expected_output: str) -> bool:
-        container = None
-        try:
-            container = self.get_container(lang)
-            if container is None:
-                print("[-] run_with_stdin: No container available")
-                return False
-
-            try:
-                container.reload()
-                if container.status != "running":
-                    raise Exception("Stale container")
-            except Exception:
-                container = self.get_container(lang)
-                if container is None:
-                    return False
-
-            if lang == "python":
-                self.copy_code(container, "main.py", code)
-                exec_cmd = "python3 /tmp/main.py"
-            elif lang == "cpp":
-                self.copy_code(container, "main.cpp", code)
-                exec_cmd = "g++ -o /tmp/app /tmp/main.cpp && chmod +x /tmp/app && /tmp/app"
-            elif lang == "csharp":
-                self.copy_code(container, "Program.cs", code)
-                exec_cmd = "cd /tmp && dotnet run"
-            else:
-                return False
-
-            b64_input = base64.b64encode(stdin_input.encode('utf-8')).decode('utf-8')
-            container.exec_run(f"sh -c 'echo {b64_input} | base64 -d > /tmp/stdin_input.txt'")
-            full_cmd = f"sh -c '{exec_cmd} < /tmp/stdin_input.txt'"
-
-            _, output_bytes = container.exec_run(full_cmd, demux=True)
-
-            stdout = output_bytes[0].decode().strip() if output_bytes[0] else ""
-            return stdout == expected_output.strip()
-        
-        except Exception as e:
-            print(f"[-] run_with_stdin error: {e}")
-            return False
-        finally:
-            if container:
-                self.cleanup(container)
-
-    @staticmethod
-    def _compare_output(actual, expected) -> bool:
-        """
-        Test ciktisini beklenen deger ile karsilastirir.
-        - None durumlari
-        - float/int hassas karsilastirma
-        - bool karsilastirma
-        - string \\r\\n -> \\n ve strip
-        - JSON parse edilmis tipler
-        """
-        if actual is None and expected is None:
-            return True
-        if actual is None or expected is None:
-            return False
-
-        # Boolean karsilastirmasi (biri bool ise digeri de mutlaka bool olmali)
-        if type(actual) is bool or type(expected) is bool:
-            return type(actual) is bool and type(expected) is bool and actual == expected
-
-        # Sayisal karsilastirma (float / int)
-        if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
-            try:
-                import math
-                return math.isclose(float(actual), float(expected), rel_tol=1e-5, abs_tol=1e-8)
-            except Exception:
-                return actual == expected
-
-        # String karsilastirma
-        if isinstance(actual, str) and isinstance(expected, str):
-            norm_actual = actual.replace('\r\n', '\n').strip()
-            norm_expected = expected.replace('\r\n', '\n').strip()
-            return norm_actual == norm_expected
-
-        # JSON string vs tip uyumsuzlugu toleransi
-        if isinstance(actual, str) and not isinstance(expected, str):
-            try:
-                return json.loads(actual) == expected
-            except Exception:
-                pass
-        if isinstance(expected, str) and not isinstance(actual, str):
-            try:
-                return actual == json.loads(expected)
-            except Exception:
-                pass
-
-        return actual == expected
-
-    def run_batch_tests(self, code: str, lang: str, function_name: str, test_cases: list,
-                        parameters: list = None, return_type: str = "", timeout: int = 10) -> list:
-        """
-        Fonksiyon tabanli sorular icin tum test senaryolarini tek bir Docker container exec
-        cagrisiyla toplu olarak calistirir ve detayli sonuc listesi dondurur.
-        """
-        lang = (lang or "").lower().strip()
-        if not test_cases:
-            return []
-
-        # Test case'lerde beklenen degerleri hazirla
-        canonical_tests = []
-        for i, t in enumerate(test_cases):
-            exp = t.get("expected") if t.get("expected") is not None else (t.get("output") if t.get("output") is not None else "")
-            canonical_tests.append({
-                "input": t.get("input", []),
-                "expected": exp
-            })
-
-        container = None
-        try:
-            container = self.get_container(lang)
-            if container is None:
-                print(f"[-] run_batch_tests: No container available for language {lang}")
-                return [{
-                    "index": i,
-                    "passed": False,
-                    "actual": None,
-                    "expected": t["expected"],
-                    "status": "error",
-                    "error_type": "system",
-                    "error_message": "Sistem hatasi: Calistirma icin uygun container bulunamadi."
-                } for i, t in enumerate(canonical_tests)]
-
-            try:
-                container.reload()
-                if container.status != "running":
-                    raise Exception("Stale container")
-            except Exception:
-                container = self.get_container(lang)
-                if container is None:
-                    return [{
-                        "index": i,
-                        "passed": False,
-                        "actual": None,
-                        "expected": t["expected"],
-                        "status": "error",
-                        "error_type": "system",
-                        "error_message": "Sistem hatasi: Container yanit vermiyor."
-                    } for i, t in enumerate(canonical_tests)]
-
-            # Driver kodu ve dosya adi belirle
-            if lang in ("python", "py"):
-                driver_code = driver_generator.generate_python_driver(code, function_name)
-                filename = "main.py"
-                exec_cmd = "python3 /tmp/main.py"
-            elif lang in ("cpp", "c++", "c"):
-                driver_code = driver_generator.generate_cpp_driver(code, function_name, parameters or [], return_type)
-                filename = "main.cpp"
-                exec_cmd = "g++ -O2 -o /tmp/app /tmp/main.cpp && chmod +x /tmp/app && /tmp/app"
-            elif lang in ("csharp", "c#", "cs"):
-                driver_code = driver_generator.generate_csharp_driver(code, function_name, parameters or [], return_type)
-                filename = "Program.cs"
-                csproj = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net7.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup></Project>'
-                b64_csproj = base64.b64encode(csproj.encode('utf-8')).decode('utf-8')
-                container.exec_run(f"sh -c 'echo {b64_csproj} | base64 -d > /tmp/app.csproj'")
-                exec_cmd = "cd /tmp && dotnet run"
-            else:
-                return [{
-                    "index": i,
-                    "passed": False,
-                    "actual": None,
-                    "expected": t["expected"],
-                    "status": "error",
-                    "error_type": "system",
-                    "error_message": f"Desteklenmeyen programlama dili: {lang}"
-                } for i, t in enumerate(canonical_tests)]
-
-            # Driver kodunu ve test case JSON dosyasini container'a yukle
-            self.copy_code(container, filename, driver_code)
-            tests_json_str = json.dumps(canonical_tests, ensure_ascii=False)
-            self.copy_code(container, "tests.json", tests_json_str)
-
-            full_cmd = f"timeout {timeout} sh -c '{exec_cmd} < /tmp/tests.json'"
-            exit_code, output_bytes = container.exec_run(full_cmd, demux=True)
-
-            stdout = output_bytes[0].decode('utf-8', errors='replace').strip() if output_bytes and output_bytes[0] else ""
-            stderr = output_bytes[1].decode('utf-8', errors='replace').strip() if output_bytes and output_bytes[1] else ""
-
-            # 1. Zaman asimi kontrolu (timeout komutu cikis kodu 124 veya 137 doner)
-            if exit_code in (124, 137):
-                return [{
-                    "index": i,
-                    "passed": False,
-                    "actual": None,
-                    "expected": t["expected"],
-                    "stdout": "",
-                    "status": "error",
-                    "error_type": "timeout",
-                    "error_message": f"Zaman asimi ({timeout} saniye)"
-                } for i, t in enumerate(canonical_tests)]
-
-            # 2. Derleme hatasi kontrolu (ozellikle C++ / C# veya Python SyntaxError)
-            if exit_code != 0 and not stdout:
-                return [{
-                    "index": i,
-                    "passed": False,
-                    "actual": None,
-                    "expected": t["expected"],
-                    "stdout": stderr if i == 0 else "",
-                    "status": "error",
-                    "error_type": "compilation",
-                    "error_message": stderr or "Derleme / calistirma hatasi"
-                } for i, t in enumerate(canonical_tests)]
-
-            # 3. JSON cikti cozumleme
-            json_content = None
-            if "__EXAMIDE_JSON_START__" in stdout and "__EXAMIDE_JSON_END__" in stdout:
+    def status_questions(self, student):
+        if student in self.status_question_cache:
+            return self.status_question_cache[student]
+        exam = self.exam_data
+        source = self.student_questions(student) if student else exam.get("questions", {})
+        order = list(source)
+        questions = {}
+        fields = ("title", "description", "function_name", "parameters", "return_type", "difficulty",
+                  "run-time-limit", "points", "starter_code", "starter-code")
+        for key, question in source.items():
+            tests = question.get("test-cases", [])
+            questions[key] = {field: question[field] for field in fields if field in question}
+            examples = [{field: case[field] for field in ("input", "expected", "output", "visible") if field in case}
+                        for case in public_cases(tests)]
+            questions[key].update({"test-cases": examples, "total_tests": len(tests),
+                                   "memory-limit": question.get("memory-limit", DEFAULT_RUN_MEMORY)})
+            questions[key].setdefault("run-time-limit", 10)
+            name = question.get("function_name")
+            if student and name:
                 try:
-                    json_content = stdout.split("__EXAMIDE_JSON_START__")[1].split("__EXAMIDE_JSON_END__")[0].strip()
+                    validate_question_metadata(key, question, self.active_language)
+                except InvalidQuestion:
+                    continue
+                starter = question.get("starter-code", question.get("starter_code"))
+                if isinstance(starter, dict):
+                    starter = starter.get(self.active_language)
+                if starter is None:
+                    starter = generate_starter_code(self.active_language, name,
+                                                    question.get("parameters", []),
+                                                    question.get("return_type", ""))
+                questions[key].pop("starter-code", None)
+                questions[key]["starter_code"] = starter
+        details = {"questions": questions, "question_order": order}
+        self.status_question_cache[student] = details
+        return details
+
+    def get_exam_status(self, student=None, *, details=True):
+        with self.lock:
+            self.refresh_state()
+            exam = self.exam_data
+            meta = {key: exam[key] for key in ("name", "description", "time") if key in exam}
+            if exam:
+                meta.update(exam_id=self.exam_id, language=self.active_language)
+            research = bool(exam.get("research_opt_in") and len(os.getenv("EXAMIDE_RESEARCH_KEY", "")) >= 32)
+            remaining = self.remaining_seconds(student)
+            state = self.student_state(student)
+            save_cutoff = self.save_cutoff(student)
+            submitted = student is not None and tm.grade_result(self.exam_id, student) is not None
+            now = datetime.now(timezone.utc)
+            return {
+                "state": state, "remaining_seconds": remaining,
+                "elapsed_seconds": self.elapsed_seconds(student),
+                "started_at": self.exam_started_at.isoformat() if self.exam_started_at else None,
+                "exam": meta,
+                "server_time": now.timestamp(),
+                "deadline": self.deadline(student).timestamp() if state == "running" and remaining >= 0 else None,
+                "pending_close": self.pending_close if student is None else bool(
+                    state == "ended" and not submitted and save_cutoff
+                    and now < save_cutoff + timedelta(seconds=self.save_grace)
+                ),
+                "extra_seconds": self.extra_seconds.get("", 0) + self.extra_seconds.get(student, 0),
+                **(self.status_questions(student) if details else {}),
+                "resources": {key: item["title"] for key, item in exam.get("resources", {}).items()},
+                "research_opt_in": research,
+                "integrity_disclosure": exam.get("integrity_disclosure"),
+                "research_disclosure": exam.get("research_disclosure") if research else None,
+                "research_consent": bool(research and student and tm.has_consent(self.exam_id, student)),
+                "submitted": submitted,
+            }
+
+    def grade_work(self, student, answers):
+        work = {
+            "answers": answers, "language": self.active_language, "exam_id": self.exam_id,
+            "submitted_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            work["questions"] = self.student_questions(student)
+        except InvalidQuestion as error:
+            work["configuration_error"] = str(error)
+        return work
+
+    def queue_submission(self, student, answers, *, edit_events=()):
+        return tm.save_submission(self.exam_id, student, self.grade_work(student, answers), edit_events=edit_events)
+
+    def grade_submission(self, student, work):
+        started = time.perf_counter()
+        grading_started_at = datetime.now(timezone.utc).isoformat()
+        try:
+            if "configuration_error" in work:
+                raise InvalidQuestion(work["configuration_error"])
+            for key, question in work["questions"].items():
+                validate_question(key, question, work["language"])
+            cases_by_question = {
+                key: resolve_cases(self.sandbox, work.get("exam_id", ""), key, work["language"], question,
+                                   question.get("test-cases", []))
+                for key, question in work["questions"].items()
+            }
+        except InvalidQuestion as error:
+            return {
+                "student_id": student, "submitted_at": work["submitted_at"], "grading": "needs_review",
+                "grading_started_at": grading_started_at, "graded_at": datetime.now(timezone.utc).isoformat(),
+                "grading_seconds": round(time.perf_counter() - started, 3),
+                "grading_error": str(error),
+                "questions": [{"question_id": key, "code": code} for key, code in work["answers"].items()],
+            }
+        questions = []
+        for key, question in work["questions"].items():
+            question_id = f"q{key}"
+            code = work["answers"].get(question_id, "")
+            cases = cases_by_question[key]
+            scoring = question.get("scoring", "proportional")
+            if scoring == "manual":
+                tests = []
+            elif code.strip():
+                tests = self.sandbox.grade(code, work["language"], question, cases, final=True)
+            else:
+                tests = [{"passed": False, "status": "unanswered"} for _ in cases]
+            for index, (case, verdict) in enumerate(zip(cases, tests)):
+                verdict["case_index"] = case.get("_case_index", index)
+            points = question.get("points", 0)
+            total_weight = sum(case.get("weight", 1) for case in cases)
+            passed_weight = sum(case.get("weight", 1) for case, test in zip(cases, tests) if test["passed"])
+            score = None
+            if scoring == "all_or_nothing":
+                score = points if tests and all(test["passed"] for test in tests) else 0
+            elif scoring != "manual":
+                score = round(points * passed_weight / total_weight, 4) if total_weight else 0
+            questions.append({
+                "question_id": question_id, "code": code, "tests": tests, "max_points": points,
+                "score": score,
+            })
+        result = {
+            "student_id": student, "submitted_at": work["submitted_at"], "questions": questions,
+            "grading_started_at": grading_started_at,
+            "graded_at": datetime.now(timezone.utc).isoformat(),
+            "grading_seconds": round(time.perf_counter() - started, 3),
+            "grading_version": work.get("grading_version", 0),
+            "total_tests": sum(len(q["tests"]) for q in questions),
+            "passed_tests": sum(test["passed"] for q in questions for test in q["tests"]),
+            "max_points": sum(q["max_points"] for q in questions),
+        }
+        if any(q["score"] is None for q in questions):
+            result.update(grading="needs_review", grading_error="Elle puanlanacak sorular var.")
+        else:
+            result["score"] = round(sum(q["score"] for q in questions), 4)
+        return result
+
+    def process_grades(self):
+        while not self.stop.is_set():
+            try:
+                self.refresh_state()
+                job = tm.next_grade()
+                if job is None:
+                    self.stop.wait(0.5)
+                    continue
+                exam, student, work, token = job
+                completed = threading.Event()
+
+                def renew_claim():
+                    while not completed.wait(tm.GRADE_CLAIM_SECONDS / 4):
+                        try:
+                            if not tm.renew_grade_claim(exam, student, token):
+                                break
+                        except sqlite3.Error:
+                            logging.exception("Could not renew a grading lease")
+
+                renewal = threading.Thread(target=renew_claim, daemon=True)
+                renewal.start()
+                try:
+                    result = self.grade_submission(student, work)
+                    tm.finish_grade(exam, student, result, token)
                 except Exception:
-                    json_content = None
-
-            if not json_content:
-                start_idx = stdout.find('[')
-                end_idx = stdout.rfind(']')
-                if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-                    json_content = stdout[start_idx:end_idx+1]
-                else:
-                    json_content = stdout
-
-            try:
-                driver_results = json.loads(json_content)
+                    logging.exception("Grading failed for a queued submission")
+                    tm.delay_grade(exam, student, token)
+                finally:
+                    completed.set()
+                    renewal.join()
             except Exception:
-                return [{
-                    "index": i,
-                    "passed": False,
-                    "actual": stdout[:200] if stdout else None,
-                    "expected": t["expected"],
-                    "stdout": stdout if i == 0 else "",
-                    "status": "error",
-                    "error_type": "output_parse",
-                    "error_message": f"Program ciktisi okunamadi: {stderr or stdout}"
-                } for i, t in enumerate(canonical_tests)]
-
-            # Sonuclari test case'lerle eslestir ve dogrula
-            results_by_index = {r.get("index", idx): r for idx, r in enumerate(driver_results) if isinstance(r, dict)}
-            final_results = []
-
-            for i, t in enumerate(canonical_tests):
-                r = results_by_index.get(i)
-                expected_val = t["expected"]
-
-                if not r:
-                    final_results.append({
-                        "index": i,
-                        "passed": False,
-                        "actual": None,
-                        "expected": expected_val,
-                        "stdout": "",
-                        "status": "error",
-                        "error_type": "runtime",
-                        "error_message": "Bu test senaryosu icin surucuden sonuc alinamadi."
-                    })
-                elif r.get("status") == "error":
-                    final_results.append({
-                        "index": i,
-                        "passed": False,
-                        "actual": None,
-                        "expected": expected_val,
-                        "stdout": r.get("stdout", ""),
-                        "status": "error",
-                        "error_type": r.get("error_type", "runtime"),
-                        "error_message": r.get("message", "Calisma zamani hatasi")
-                    })
-                else:
-                    actual_val = r.get("output")
-                    passed = self._compare_output(actual_val, expected_val)
-                    final_results.append({
-                        "index": i,
-                        "passed": passed,
-                        "actual": actual_val,
-                        "expected": expected_val,
-                        "stdout": r.get("stdout", ""),
-                        "status": "passed" if passed else "failed",
-                        "error_type": None if passed else "wrong_answer",
-                        "error_message": None if passed else "Hatali sonuc (Beklenen ile uyusmuyor)"
-                    })
-
-            return final_results
-
-        except Exception as e:
-            print(f"[-] run_batch_tests genel hata: {e}")
-            return [{
-                "index": i,
-                "passed": False,
-                "actual": None,
-                "expected": t.get("expected", ""),
-                "status": "error",
-                "error_type": "system",
-                "error_message": str(e)
-            } for i, t in enumerate(test_cases)]
-        finally:
-            if container:
-                self.cleanup(container)
-
-
-    def set_exam_language(self, lang):
-        print(f"[!] Switching Exam Language to: {lang}")
-        self.active_language = lang
-        self._persist_session()
-    
-        for pool_lang, q in self.pools.items():
-             if pool_lang != lang:
-                while not q.empty():
-                    try:
-                        container = q.get_nowait()
-                        container.remove(force=True)
-                    except:
-                        pass
-
-    def _maintain_pool(self):
-        while self.running:
-            if self.active_language:
-                q = self.pools[self.active_language]
-                if q.qsize() < POOL_SIZE:
-                    c = self._create_container(self.active_language)
-                    if c:
-                        q.put(c)
-            time.sleep(0.2)
-
-    def _create_container(self, lang):
-        image = IMAGE_MAP.get(lang)
-        try:
-            return self.client.containers.run(
-                image,
-                command="sleep infinity", 
-                detach=True,
-                mem_limit="128m",
-                network_disabled=True, 
-                working_dir="/tmp",
-                labels={"created_by": "exam_ide_pool"}
-            )
-        except Exception as e:
-            print(f"[-] Failed to spawn {lang}: {e}")
-            return None
-
-    def _purge_zombies(self):
-        print("[*] Hunting for zombie containers...")
-        zombies = self.client.containers.list(all=True, filters={"label": "created_by=exam_ide_pool"})
-        for z in zombies:
-            try:
-                z.remove(force=True)
-            except:
-                pass
-
-    def get_container(self, lang):
-        if lang not in self.pools:
-            raise ValueError(f"Unsupported language: {lang}")
-        try:
-            return self.pools[lang].get(timeout=10) 
-        except queue.Empty:
-            return None
-
-    def cleanup(self, container):
-        try:
-            container.remove(force=True)
-        except:
-            pass
-
-    def copy_code(self, container, filename, code_str):
-        b64_code = base64.b64encode(code_str.encode('utf-8')).decode('utf-8')
-        cmd = f"sh -c 'echo {b64_code} | base64 -d > /tmp/{filename}'"
-        container.exec_run(cmd)
+                logging.exception("Exam background worker failed")
+                self.stop.wait(2)
 
     def shutdown(self):
-        self.running = False
-        self._purge_zombies()
+        self.stop.set()
+        self.sandbox.close()
 
-pool_manager = WarmContainerPool()
+
+pool_manager = ExamManager()

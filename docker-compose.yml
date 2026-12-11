@@ -1,64 +1,128 @@
+x-app-build: &app-build
+  context: .
+  dockerfile: backend/Dockerfile
+  target: backend
+
 services:
   docker-proxy:
-    image: tecnativa/docker-socket-proxy
-    privileged: true
+    build: *app-build
+    command: ["python", "-m", "docker_policy"]
+    user: "0:0"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${EXAMIDE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
     environment:
-      - CONTAINERS=1
-      - POST=1
-      - DELETE=1
-      - EXEC=1
-      - VOLUMES=0
-      - FLASK_DEBUG=0
-      - NETWORKS=1
-    networks:
-      - internal-network
-    restart: always
-
-  backend:
-    build:
-      context: . 
-      dockerfile: ./backend/Dockerfile
-    expose:
-      - "5000"
-    volumes:
-      - .:/app
-      - ./frontend_client:/frontend_client
-      - grader_data:/app/grader
-    env_file:
-      - ./.env
-    environment:
-      - PYTHONPATH=/app
-      - DOCKER_HOST=tcp://docker-proxy:2375
-    restart: always
+      EXAMIDE_CONTAINER_RUNTIME: ${EXAMIDE_CONTAINER_RUNTIME:-runc}
+      EXAMIDE_GRADER_IMAGE_REF: ${EXAMIDE_GRADER_IMAGE_REF:-exam-grader-iso}
+      EXAMIDE_GRADER_IMAGE_ID: ${EXAMIDE_GRADER_IMAGE_ID:-}
+      EXAMIDE_POLICY_SCOPE: ${COMPOSE_PROJECT_NAME:-examide}
     depends_on:
-      - docker-proxy
-    networks:
-      - internal-network
-
-  nginx:
-    image: nginx:alpine
-    ports:
-      - "80:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      - backend
-    networks:
-      - internal-network
-    restart: always
+      grader-base:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    networks: [docker-control]
+    restart: unless-stopped
 
   grader-base:
     build:
       context: ./grader
       dockerfile: Dockerfile.exec
-    image: exam-grader-iso
+    image: ${EXAMIDE_GRADER_IMAGE_REF:-exam-grader-iso}
+    command: ["/bin/true"]
+    network_mode: none
+
+  runner:
+    build: *app-build
+    command: ["gunicorn", "--bind", "0.0.0.0:5050", "--worker-class", "gthread",
+              "--workers", "1", "--threads", "64", "--config", "python:grader_service", "grader_service:app()"]
+    stop_grace_period: 35s
+    environment:
+      DOCKER_HOST: tcp://docker-proxy:2375
+      EXAMIDE_CONTAINER_RUNTIME: ${EXAMIDE_CONTAINER_RUNTIME:-runc}
+      EXAMIDE_GRADER_TOKEN: ${EXAMIDE_GRADER_TOKEN:-}
+      EXAMIDE_POOL_SIZE: ${EXAMIDE_POOL_SIZE:-}
+      EXAMIDE_COMPILE_POOL_SIZE: ${EXAMIDE_COMPILE_POOL_SIZE:-}
+      EXAMIDE_RUN_POOL_SIZE: ${EXAMIDE_RUN_POOL_SIZE:-}
+      EXAMIDE_COMPILE_SLOTS: ${EXAMIDE_COMPILE_SLOTS:-}
+      EXAMIDE_EXECUTION_SLOTS: ${EXAMIDE_EXECUTION_SLOTS:-4}
+      EXAMIDE_EXECUTION_STRATEGY: ${EXAMIDE_EXECUTION_STRATEGY:-warm-batch}
+    depends_on:
+      docker-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    networks: [grading, docker-control]
+    restart: unless-stopped
+
+  backend:
+    build: *app-build
+    volumes:
+      - grader_data:/app/grader
+    environment:
+      SECRET_KEY: ${SECRET_KEY:-}
+      EXAMIDE_ADMIN_TOKEN: ${EXAMIDE_ADMIN_TOKEN:-}
+      EXAMIDE_RESEARCH_KEY: ${EXAMIDE_RESEARCH_KEY:-}
+      EXAMIDE_LAB_HTTPS: "1"
+      EXAMIDE_TRUST_PROXY: "1"
+      EXAMIDE_GRADER_URL: http://runner:5050
+      EXAMIDE_GRADER_TOKEN: ${EXAMIDE_GRADER_TOKEN:-}
+      EXAMIDE_SQLITE_SYNC: ${EXAMIDE_SQLITE_SYNC:-FULL}
+      EXAMIDE_SAVE_GRACE_SECONDS: ${EXAMIDE_SAVE_GRACE_SECONDS:-15}
+      EXAMIDE_AUTO_PAUSE_ON_RESTART: ${EXAMIDE_AUTO_PAUSE_ON_RESTART:-0}
+      EXAMIDE_BACKUP_DIR: ${EXAMIDE_BACKUP_DIR:-}
+      EXAMIDE_EXECUTION_SLOTS: ${EXAMIDE_EXECUTION_SLOTS:-4}
+      EXAMIDE_GRADING_WORKERS: ${EXAMIDE_GRADING_WORKERS:-${EXAMIDE_EXECUTION_SLOTS:-4}}
+      EXAMIDE_EXECUTION_STRATEGY: ${EXAMIDE_EXECUTION_STRATEGY:-warm-batch}
+      EXAMIDE_PREVIEW_SLOTS: ${EXAMIDE_PREVIEW_SLOTS:-48}
+      EXAMIDE_REVIEW_BLOCK_SIZE: ${EXAMIDE_REVIEW_BLOCK_SIZE:-100}
+      EXAMIDE_REVIEW_CHARS_PER_MINUTE: ${EXAMIDE_REVIEW_CHARS_PER_MINUTE:-400}
+    depends_on:
+      runner:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    networks: [internal-network, grading]
+    restart: unless-stopped
+
+  nginx:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: nginx
+    ports:
+      - "${EXAMIDE_LAB_BIND:-127.0.0.1}:443:443"
+    volumes:
+      - ${EXAMIDE_TLS_DIR:-./nginx/tls}:/etc/nginx/tls:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [lab-edge, internal-network]
+    restart: unless-stopped
 
 networks:
+  lab-edge: {}
   internal-network:
-    driver: bridge
+    internal: true
+  grading:
+    internal: true
+  docker-control:
+    internal: true
 
 volumes:
-  grader_data:
-    driver: local
+  grader_data: {}

@@ -3,7 +3,6 @@
    Light/Dark Theme Support
    ======================================== */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
 /* ========================================
    Dark Theme (Default)
@@ -421,6 +420,13 @@ body {
     font-size: 0.92rem;
     line-height: 1.75;
     margin-bottom: 16px;
+}
+
+.question-description,
+.example-content code,
+.example-content .explanation {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .question-body h5 {

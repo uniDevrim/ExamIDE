@@ -1,168 +1,150 @@
-        /* ─────────────────────────────────────
-           Exam Actions
-        ───────────────────────────────────── */
-        async function startExam() {
-            examState = 'running';
-            examStartTime = Date.now();
-            pauseOffset = 0;
-            globalExamId = loadedFile?.data?.exam_id || 'exam_001';
+let examStatusRequest = 0;
+const rosterForm = document.getElementById('rosterForm');
 
-            setExamStateBadge('running');
-            updateButtons();
-            startTimer();
-            showToast('Sınav başlatıldı!', 'success');
+rosterForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = rosterForm.querySelector('button');
+    const status = document.getElementById('rosterStatus');
+    button.disabled = true;
+    try {
+        const response = await fetch('/api/admin/roster', { method: 'POST', body: new FormData(rosterForm) });
+        if (!response.ok) throw new Error((await response.json()).error || 'Liste yüklenemedi.');
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'access-codes.csv';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        rosterForm.reset();
+        status.textContent = 'Liste hazır. Erişim kodlarını öğrencilere ayrı ayrı iletin.';
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
 
-            // API call (non-blocking)
-            try {
-                const body = {
-                    language: loadedFile?.data?.language || 'python',
-                    exam_data: loadedFile?.data || null
-                };
-                const res = await fetch('/api/admin/start_exam', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body)
-                });
-                const result = await res.json();
-                if (!res.ok) showToast(result.error || 'Başlatma hatası.', 'danger');
-            } catch (e) { console.warn('start_exam API hatasyı:', e); }
-        }
+const timeExtensionForm = document.getElementById('timeExtensionForm');
+timeExtensionForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const examId = globalExamId;
+    if (!examId) return;
+    const student = document.getElementById('extensionStudent').value.trim();
+    const minutes = document.getElementById('extraMinutes').valueAsNumber;
+    const status = document.getElementById('extensionStatus');
+    status.textContent = '';
+    const changed = await applyExamAction('exam/' + encodeURIComponent(examId) + '/extend_time', {
+        minutes, ...(student && { student_no: student }),
+    });
+    if (changed && globalExamId === examId) {
+        status.textContent = student ? `${student} numaralı öğrenciye ${minutes} dakika eklendi.`
+            : `Sınava ${minutes} dakika eklendi.`;
+    }
+});
 
-        async function pauseExam() {
-            examState = 'paused';
-            pauseStart = Date.now();
-
-            setExamStateBadge('paused');
-            updateButtons();
-
-            const statusEl = document.getElementById('examStatusTimer');
-            statusEl.textContent = 'Duraklatıldı';
-            statusEl.style.color = 'var(--accent-warning)';
-            document.getElementById('elapsedTimer').className = 'timer-value paused';
-
-            showToast('Sınav duraklatıldı.', 'warning');
-            try { await fetch('/api/admin/pause_exam', { method: 'POST' }); } catch { }
-        }
-
-        async function resumeExam() {
-            if (pauseStart) pauseOffset += Date.now() - pauseStart;
-            pauseStart = null;
-            examState = 'running';
-
-            setExamStateBadge('running');
-            updateButtons();
-
-            const statusEl = document.getElementById('examStatusTimer');
-            statusEl.textContent = 'Aktif';
-            statusEl.style.color = 'var(--accent-success)';
-            document.getElementById('elapsedTimer').className = 'timer-value running';
-
-            showToast('Sınav devam ettiriliyor.', 'info');
-            try { await fetch('/api/admin/resume_exam', { method: 'POST' }); } catch { }
-        }
-
-        function confirmEndExam() {
-            document.getElementById('confirmModal').classList.add('visible');
-        }
-
-        function closeConfirmModal() {
-            document.getElementById('confirmModal').classList.remove('visible');
-        }
-
-        async function endExam() {
-            closeConfirmModal();
-            examState = 'ended';
-            stopTimer();
-
-            setExamStateBadge('ended');
-            updateButtons();
-
-            const statusEl = document.getElementById('examStatusTimer');
-            statusEl.textContent = 'Sona Erdi';
-            statusEl.style.color = 'var(--accent-danger)';
-            document.getElementById('elapsedTimer').className = 'timer-value';
-            document.getElementById('elapsedTimer').style.color = 'var(--accent-danger)';
-
-            showToast('Sınav sona erdirildi.', 'danger', 4000);
-            try { await fetch('/api/admin/end_exam', { method: 'POST' }); } catch { }
-        }
-
-        // Close modal on overlay click
-        document.getElementById('confirmModal').addEventListener('click', function (e) {
-            if (e.target === this) closeConfirmModal();
+async function applyExamAction(action, body) {
+    if (examActionPending) return false;
+    examActionPending = true;
+    ++examStatusRequest;
+    updateButtons();
+    try {
+        const response = await fetch('/api/admin/' + action, {
+            method: 'POST',
+            headers: body ? { 'Content-Type': 'application/json' } : {},
+            body: body ? JSON.stringify(body) : undefined
         });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'İşlem başarısız.');
+        await restoreExamState();
+        if (action === 'end_exam') loadResults();
+        return true;
+    } catch (error) {
+        showToast(error.message, 'danger');
+        return false;
+    } finally {
+        examActionPending = false;
+        updateButtons();
+    }
+}
 
+async function startExam() {
+    const selected = loadedFile;
+    if (!selected?.data || (examState !== 'idle' && examState !== 'ended')) return;
+    const started = await applyExamAction('start_exam', {
+        language: selected.data.language,
+        exam_data: selected.data
+    });
+    if (started) {
+        document.getElementById('rosterStatus').textContent = '';
+        if (loadedFile === selected) removeFile(false);
+    }
+}
 
-        /* ─────────────────────────────────────
-           Sayfa Yenileme: Exam State Geri Yükle
-        ───────────────────────────────────── */
-        async function restoreExamState() {
-            try {
-                const res = await fetch('/api/admin/exam/status');
-                if (!res.ok) return;
-                const status = await res.json();
+function pauseExam() {
+    return applyExamAction('pause_exam');
+}
 
-                const state    = status.state;
-                const exam     = status.exam || {};
-                const questions = status.questions || {};
-                const qCount   = Object.keys(questions).length;
+function resumeExam() {
+    return applyExamAction('resume_exam');
+}
 
-                if (state === 'idle') return; // Geri yüklenecek bir şey yok
+function confirmEndExam() {
+    document.getElementById('confirmModal').classList.add('visible');
+}
 
-                // ── examState'i geri al ──
-                examState = state;
-                jsonLoaded = true;
-                globalExamId = exam.exam_id || 'exam_001';
+function closeConfirmModal() {
+    document.getElementById('confirmModal').classList.remove('visible');
+}
 
-                // ── Dosya yükleme göstergesini restore et ──
-                if (exam.name) {
-                    questionCount = qCount;
-                    loadedFile = { name: `${exam.name} (sunucudan)`, data: null, questions };
+async function endExam() {
+    closeConfirmModal();
+    await applyExamAction('end_exam');
+}
 
-                    document.getElementById('fileLoaded').classList.add('visible');
-                    document.getElementById('fileLoadedName').textContent = exam.name;
-                    document.getElementById('fileLoadedMeta').textContent =
-                        `${qCount} soru • ${exam.language || ''} • Sunucudan yüklendi`;
+document.getElementById('confirmModal').addEventListener('click', function (e) {
+    if (e.target === this) closeConfirmModal();
+});
 
-                    document.getElementById('questionsInfo').style.display = 'flex';
-                    document.getElementById('qCount').textContent = qCount;
-                }
+async function restoreExamState() {
+    const request = ++examStatusRequest;
+    try {
+        const res = await fetch('/api/admin/exam/status');
+        if (!res.ok) return;
+        const status = await res.json();
+        if (request !== examStatusRequest) return;
 
-                // ── Badge & butonlar ──
-                setExamStateBadge(state);
-                updateButtons();
-
-                // ── Elapsed timer'ı restore et ──
-                const timerEl  = document.getElementById('elapsedTimer');
-                const statusEl = document.getElementById('examStatusTimer');
-
-                if (state === 'running') {
-                    // started_at + elapsed hesapla
-                    if (status.started_at) {
-                        const startedAt  = new Date(status.started_at);
-                        examStartTime    = startedAt.getTime();
-                        pauseOffset      = 0; // pause bilgisi elimizde yok, 0 al
-
-                        timerEl.className    = 'timer-value running';
-                        statusEl.textContent = 'Aktif';
-                        statusEl.style.color = 'var(--accent-success)';
-                        startTimer();
-                    }
-                } else if (state === 'paused') {
-                    timerEl.className    = 'timer-value paused';
-                    statusEl.textContent = 'Duraklatıldı';
-                    statusEl.style.color = 'var(--accent-warning)';
-                } else if (state === 'ended') {
-                    timerEl.className        = 'timer-value';
-                    timerEl.style.color      = 'var(--accent-danger)';
-                    statusEl.textContent     = 'Sona Erdi';
-                    statusEl.style.color     = 'var(--accent-danger)';
-                }
-
-                showToast(`Sınav durumu geri yüklendi: ${state === 'running' ? 'Devam ediyor' : state === 'paused' ? 'Duraklatılmış' : 'Sona Erdi'}`, 'info');
-
-            } catch (e) {
-                console.warn('restoreExamState hatası:', e);
-            }
+        examState = status.state;
+        examClosing = Boolean(status.pending_close);
+        const examId = status.exam?.exam_id || null;
+        if (globalExamId !== examId) {
+            globalExamId = examId;
+            document.getElementById('extensionStatus').textContent = '';
+            timeExtensionForm.reset();
+            if (document.getElementById('processReviewPanel').open) loadReview();
+            if (document.getElementById('similarityPanel').open) loadSimilarity();
+            resetPlayback();
+            allResults = [];
+            renderResultsList();
         }
+        setExamStateBadge(examState);
+        updateButtons();
 
+        const name = document.getElementById('currentExamName');
+        name.textContent = status.exam?.name || '';
+        name.hidden = !name.textContent;
+
+        const labels = { idle: '—', running: 'Aktif', paused: 'Duraklatıldı', ended: 'Sona Erdi' };
+        const colors = { idle: 'muted', running: 'success', paused: 'warning', ended: 'danger' };
+        const timer = document.getElementById('elapsedTimer');
+        const stateLabel = document.getElementById('examStatusTimer');
+        const elapsed = status.elapsed_seconds || 0;
+        stopTimer();
+        timer.className = 'timer-value ' + examState;
+        timer.textContent = formatTime(elapsed * 1000);
+        stateLabel.textContent = labels[examState];
+        stateLabel.style.color = 'var(--accent-' + colors[examState] + ')';
+        if (examState === 'running') startTimer(elapsed, status.remaining_seconds);
+    } catch (error) {
+        console.warn('Sınav durumu alınamadı:', error);
+    }
+}

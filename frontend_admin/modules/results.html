@@ -1,25 +1,68 @@
     <!-- Sonuçlar ve Değerlendirme Sekmesi (Accordion) -->
     <div class="accordion-panel" id="resultsAccordion">
-        <div class="accordion-header" onclick="toggleAccordion('resultsAccordion'); loadResults();">
+        <div class="accordion-header" data-click="openResults">
             <div class="accordion-title">
                 <i class="bi bi-journal-check"></i>
                 Sonuçlar ve Değerlendirme
             </div>
             <div style="display:flex; align-items:center; gap:10px;">
-                <button class="btn btn-sm btn-outline-primary" style="padding: 2px 8px; font-size: 0.8rem;" onclick="event.stopPropagation(); loadResults();">
+                <button class="btn btn-sm btn-outline-secondary" id="downloadGrades">
+                    Notları indir (CSV)
+                </button>
+                <button class="btn btn-sm btn-outline-secondary" id="downloadGradesXlsx">XLSX</button>
+                <button class="btn btn-sm btn-outline-secondary"
+                        data-click="downloadResearchExport">
+                    ProgSnap2
+                </button>
+                <button class="btn btn-sm btn-outline-primary" style="padding: 2px 8px; font-size: 0.8rem;" data-click="loadResults">
                     <i class="bi bi-arrow-clockwise"></i> Yenile
                 </button>
                 <i class="bi bi-chevron-down accordion-chevron"></i>
             </div>
         </div>
         <div class="accordion-body" style="padding:0;">
+            <div class="p-3">
+                <label for="resultsExam">Oturum</label>
+                <select id="resultsExam" class="form-select"><option value="">Etkin oturum</option></select>
+            </div>
+            <details class="px-3 pb-3">
+                <summary>Notları düzenle</summary>
+                <form id="gradeAdjustmentForm" class="row g-2 mt-1">
+                    <label class="col-md-4">İşlem
+                        <select name="activity" class="form-select">
+                            <option value="override">Elle puan ver</option>
+                            <option value="regrade">Testi düzelt ve tekrar puanla</option>
+                        </select>
+                    </label>
+                    <label class="col-md-4">Öğrenci numaraları
+                        <input name="students" class="form-control" placeholder="Virgülle ayırın. Tekrar puanlama için boş = tümü">
+                    </label>
+                    <label class="col-md-4">Soru kimliği
+                        <input name="question" class="form-control" required placeholder="JSON dosyasındaki kimlik">
+                    </label>
+                    <label class="col-md-4" data-grade-field="override">Puan
+                        <input name="score" class="form-control" type="number" min="0" step="any">
+                    </label>
+                    <label class="col-md-4" data-grade-field="regrade" hidden>Test numarası (1'den başlar)
+                        <input name="case" class="form-control" type="number" min="1" max="50">
+                    </label>
+                    <label class="col-md-8" data-grade-field="regrade" hidden>Düzeltilmiş test alanları (JSON)
+                        <input name="correction" class="form-control" placeholder='{"expected": 42}'>
+                    </label>
+                    <label class="col-12">Gerekçe
+                        <input name="reason" class="form-control" maxlength="500" required>
+                    </label>
+                    <div><button class="btn btn-primary" type="submit">Uygula</button></div>
+                    <p id="gradeAdjustmentStatus" role="status"></p>
+                </form>
+            </details>
             <div class="table-responsive">
                 <table class="table">
                     <thead>
                         <tr>
                             <th>Öğrenci No</th>
                             <th>Teslim Zamanı</th>
-                            <th>Çözülen Soru Sayısı</th>
+                            <th>Puan</th>
                             <th>Aksiyon</th>
                         </tr>
                     </thead>

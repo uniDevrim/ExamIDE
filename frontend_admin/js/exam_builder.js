@@ -7,13 +7,13 @@ function addQuestionCard() {
     const container = document.getElementById("questionsContainer");
     const cardHtml = `
         <div class="accordion-panel open question-card" id="questionCard_${qId}" style="margin-bottom: 20px; border-left: 4px solid var(--accent-primary); box-shadow: var(--shadow-sm); transition: all 0.3s;">
-            <div class="accordion-header" style="justify-content: space-between; border-bottom: 1px solid var(--border-color); cursor: pointer;" onclick="toggleAccordion('questionCard_${qId}')">
+            <div class="accordion-header" style="justify-content: space-between; border-bottom: 1px solid var(--border-color); cursor: pointer;" data-click="toggleAccordion" data-value="questionCard_${qId}">
                 <div class="accordion-title">
                     <i class="bi bi-file-code"></i> Soru ${qId}
                 </div>
                 <div style="display:flex; align-items:center; gap: 15px;">
                     <i class="bi bi-chevron-down toggle-icon" style="transition: transform 0.3s; color: var(--text-muted);"></i>
-                    <button class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); removeQuestionCard(${qId})" style="border:none;">
+                    <button class="btn btn-sm btn-outline-danger" data-click="removeQuestionCard" data-value="${qId}" style="border:none;">
                         <i class="bi bi-trash"></i> Sil
                     </button>
                 </div>
@@ -35,7 +35,7 @@ function addQuestionCard() {
                     <div class="col-md-6">
                         <div class="form-floating">
                             <input type="text" class="form-control q-funcname" id="qFuncName_${qId}" placeholder="Fonksiyon Adı" value="solution" required style="background: var(--bg-secondary); border-color: var(--border-color); color: var(--text-primary);">
-                            <label for="qFuncName_${qId}" style="color: var(--text-muted);">Fonksiyon Adı (Örn: is_prime, twoSum)</label>
+                            <label for="qFuncName_${qId}" style="color: var(--text-muted);">Fonksiyon adı (stdin/stdout için boş bırakın)</label>
                         </div>
                     </div>
                     <div class="col-md-6">
@@ -50,7 +50,7 @@ function addQuestionCard() {
                                 <label style="color: var(--text-primary); font-size: 0.85rem; font-weight:600; margin: 0;">
                                     <i class="bi bi-sliders"></i> Fonksiyon Parametreleri
                                 </label>
-                                <button type="button" class="btn btn-sm btn-outline-primary" onclick="addParameter(${qId})" style="font-size:0.75rem; padding: 3px 10px;">
+                                <button type="button" class="btn btn-sm btn-outline-primary" data-click="addParameter" data-value="${qId}" style="font-size:0.75rem; padding: 3px 10px;">
                                     <i class="bi bi-plus-circle"></i> Parametre Ekle
                                 </button>
                             </div>
@@ -67,7 +67,7 @@ function addQuestionCard() {
                     </div>
                     <div class="col-md-4">
                         <div class="form-floating">
-                            <input type="number" class="form-control q-memory" id="qMem_${qId}" placeholder="Bellek" value="1024" required style="background: var(--bg-secondary); border-color: var(--border-color); color: var(--text-primary);">
+                            <input type="number" class="form-control q-memory" id="qMem_${qId}" placeholder="Bellek" value="128" min="64" max="512" required style="background: var(--bg-secondary); border-color: var(--border-color); color: var(--text-primary);">
                             <label for="qMem_${qId}" style="color: var(--text-muted);">Bellek Sınırı (MB)</label>
                         </div>
                     </div>
@@ -85,7 +85,7 @@ function addQuestionCard() {
                 <div id="testCasesContainer_${qId}">
                     <!-- Test cases go here -->
                 </div>
-                <button class="btn btn-sm btn-outline-primary mt-2" onclick="addTestCase(${qId})" style="border-style: dashed;">
+                <button class="btn btn-sm btn-outline-primary mt-2" data-click="addTestCase" data-value="${qId}" style="border-style: dashed;">
                     <i class="bi bi-plus"></i> Yeni Test Case Ekle
                 </button>
             </div>
@@ -126,7 +126,7 @@ function addParameter(qId, name = '', type = 'int') {
             </div>
         </div>
         <div class="col-md-1 d-flex justify-content-end">
-            <button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('.param-row').remove()" title="Parametre Sil" style="height: 45px; width: 45px; border-radius: 8px;">
+            <button type="button" class="btn btn-sm btn-outline-danger" data-click="removeParameter" title="Parametre Sil" style="height: 45px; width: 45px; border-radius: 8px;">
                 <i class="bi bi-trash"></i>
             </button>
         </div>
@@ -161,7 +161,8 @@ function addTestCase(qId) {
             </div>
         </div>
         <div class="col-md-2 d-flex justify-content-end">
-            <button class="btn btn-sm btn-outline-danger" onclick="this.parentElement.parentElement.remove()" title="Test Case Sil" style="height: 55px; width: 55px; border-radius: 8px;">
+            <label class="me-2"><input class="tc-public" type="checkbox" ${tcId <= 2 ? "checked" : ""}> Açık</label>
+            <button class="btn btn-sm btn-outline-danger" data-click="removeTestCase" title="Test Case Sil" style="height: 55px; width: 55px; border-radius: 8px;">
                 <i class="bi bi-trash"></i>
             </button>
         </div>
@@ -198,23 +199,23 @@ function generateExamJson() {
     
     let hasError = false;
     
-    questionCards.forEach((card, index) => {
-        const qIndex = index + 1;
+    questionCards.forEach(card => {
+        const questionId = card.id.slice('questionCard_'.length);
         const title = card.querySelector(".q-title").value.trim();
         const desc = card.querySelector(".q-desc").value.trim();
         const funcName = (card.querySelector(".q-funcname")?.value || "").trim();
         const returnType = (card.querySelector(".q-returntype")?.value || "void").trim();
         const runTime = parseInt(card.querySelector(".q-time").value) || 5;
-        const memLimit = parseInt(card.querySelector(".q-memory").value) || 1024;
-        const points = parseInt(card.querySelector(".q-points").value) || 10;
+        const memLimit = Number(card.querySelector(".q-memory").value || 128);
+        const points = Number(card.querySelector(".q-points").value || 10);
         
         if (!title) {
             hasError = true;
-            showToast(`Soru ${qIndex} başlığı eksik.`, "warning");
+            showToast(`Soru ${questionId} başlığı eksik.`, "warning");
         }
-        if (!funcName) {
+        if (!Number.isInteger(memLimit) || memLimit < 64 || memLimit > 512) {
             hasError = true;
-            showToast(`Soru ${qIndex} fonksiyon adı eksik.`, "warning");
+            showToast(`Soru ${questionId} için 64–512 MiB bellek seçin.`, "warning");
         }
 
         // Parametreleri topla
@@ -232,17 +233,17 @@ function generateExamJson() {
         const testCases = [];
         
         testCaseRows.forEach(row => {
-            const inputRaw = row.querySelector(".tc-input").value.trim();
-            const outputRaw = row.querySelector(".tc-output").value.trim();
+            const inputRaw = row.querySelector(".tc-input").value;
+            const outputRaw = row.querySelector(".tc-output").value;
             
             let parsedInput = inputRaw;
             try {
                 parsedInput = JSON.parse(inputRaw);
             } catch (e) {
                 // Eğer doğrudan dizi değilse [inputRaw] olarak sarmala
-                if (!inputRaw.startsWith('[') && !isNaN(Number(inputRaw))) {
+                if (funcName && inputRaw.trim() && !inputRaw.startsWith('[') && !isNaN(Number(inputRaw))) {
                     parsedInput = [Number(inputRaw)];
-                } else if (!inputRaw.startsWith('[')) {
+                } else if (funcName && !inputRaw.startsWith('[')) {
                     parsedInput = [inputRaw];
                 }
             }
@@ -253,26 +254,25 @@ function generateExamJson() {
             } catch (e) {
                 if (outputRaw.toLowerCase() === 'true') parsedExpected = true;
                 else if (outputRaw.toLowerCase() === 'false') parsedExpected = false;
-                else if (!isNaN(Number(outputRaw))) parsedExpected = Number(outputRaw);
+                else if (outputRaw.trim() && !isNaN(Number(outputRaw))) parsedExpected = Number(outputRaw);
             }
 
             testCases.push({
-                input: parsedInput,
-                expected: parsedExpected
+                input: funcName && !Array.isArray(parsedInput) ? [parsedInput] : parsedInput,
+                expected: parsedExpected,
+                visible: row.querySelector(".tc-public").checked
             });
         });
         
         if (testCases.length === 0) {
             hasError = true;
-            showToast(`Soru ${qIndex} için en az bir test case ekleyin.`, "warning");
+            showToast(`Soru ${questionId} için en az bir test senaryosu ekleyin.`, "warning");
         }
         
-        result.questions[qIndex.toString()] = {
+        result.questions[questionId] = {
             title: title,
             description: desc,
-            function_name: funcName,
-            parameters: parameters,
-            return_type: returnType,
+            ...(funcName && { function_name: funcName, parameters, return_type: returnType }),
             "test-cases": testCases,
             "run-time-limit": runTime,
             "memory-limit": memLimit,
@@ -281,18 +281,76 @@ function generateExamJson() {
     });
     
     if (hasError) return;
-    
-    // Trigger download
+    const editor = document.getElementById('builderJson');
+    if (!editor.value.trim()) editor.value = JSON.stringify(result, null, 2);
+    downloadExamDefinition(result);
+}
+
+function downloadExamDefinition(result) {
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(result, null, 2));
     const downloadAnchorNode = document.createElement("a");
     downloadAnchorNode.setAttribute("href", dataStr);
-    downloadAnchorNode.setAttribute("download", examName.replace(/[^a-zA-Z0-9]/g, "_").toLowerCase() + ".json");
+    const filename = String(result.name || result.exam_id || 'sinav').replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase();
+    downloadAnchorNode.setAttribute("download", filename + ".json");
     document.body.appendChild(downloadAnchorNode); // required for firefox
     downloadAnchorNode.click();
     downloadAnchorNode.remove();
     
     showToast("JSON başarıyla oluşturuldu ve indirildi!", "success");
 }
+
+function builderDefinition() {
+    const exam = JSON.parse(document.getElementById('builderJson').value);
+    if (!exam?.questions || Array.isArray(exam.questions) || typeof exam.questions !== 'object') {
+        throw new Error('Sınav JSON dosyasında questions nesnesi gerekli.');
+    }
+    return exam;
+}
+
+function downloadBuilderJson() {
+    try {
+        downloadExamDefinition(builderDefinition());
+    } catch (error) {
+        showToast(error.message, 'danger');
+    }
+}
+
+async function checkBuilderReferences(button) {
+    const status = document.getElementById('builderReferenceStatus');
+    button.disabled = true;
+    try {
+        const exam = builderDefinition();
+        const keys = Object.keys(exam.questions).filter(key => exam.questions[key]?.reference_solution);
+        for (const key of keys) {
+            status.textContent = `Soru ${key} sınanıyor…`;
+            const response = await fetch('/api/admin/reference_check', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ exam_data: exam, question_id: key }),
+            });
+            if (!response.ok) throw new Error((await response.json()).error);
+        }
+        status.textContent = keys.length ? `${keys.length} referans çözüm örnek girdilerle çalıştı.`
+            : 'Sınanacak referans çözüm bulunamadı.';
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+
+document.getElementById('builderJsonFile').addEventListener('change', async event => {
+    const input = event.currentTarget;
+    try {
+        if (input.files.length) {
+            const exam = JSON.parse(await input.files[0].text());
+            document.getElementById('builderJson').value = JSON.stringify(exam, null, 2);
+        }
+    } catch {
+        showToast('Sınav JSON dosyası okunamadı.', 'danger');
+    } finally {
+        input.value = '';
+    }
+});
 
 document.addEventListener("DOMContentLoaded", () => {
     addQuestionCard();

@@ -34,7 +34,9 @@
             const container = document.getElementById('toastContainer');
             const el = document.createElement('div');
             el.className = `toast-item ${type}`;
-            el.innerHTML = `<i class="bi ${icons[type] || icons.info}"></i> ${msg}`;
+            const icon = document.createElement('i');
+            icon.className = 'bi ' + (icons[type] || icons.info);
+            el.append(icon, document.createTextNode(' ' + msg));
             container.appendChild(el);
             setTimeout(() => {
                 el.style.transition = 'opacity 0.3s, transform 0.3s';

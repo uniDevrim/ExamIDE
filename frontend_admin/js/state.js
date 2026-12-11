@@ -2,12 +2,11 @@
            State
         ───────────────────────────────────── */
         let examState = 'idle';   // idle | running | paused | ended
-        let jsonLoaded = false;
         let loadedFile = null;
-        let questionCount = 0;
-        let examStartTime = null;
+        let examActionPending = false;
+        let examClosing = false;
         let timerInterval = null;
-        let globalExamId = 'exam_001';
+        let globalExamId = null;
 
 
         /* ─────────────────────────────────────
@@ -18,12 +17,17 @@
             const pause = document.getElementById('btnPause');
             const resume = document.getElementById('btnResume');
             const end = document.getElementById('btnEnd');
+            const extend = document.getElementById('extendTimeButton');
+            const active = examState === 'running' || examState === 'paused';
+            document.getElementById('timeExtensionForm').hidden = !active;
+            extend.disabled = !active || examActionPending;
 
             // Reset all
             [start, pause, resume, end].forEach(b => b.disabled = true);
 
-            if (examState === 'idle') {
-                start.disabled = !jsonLoaded;
+            if (examActionPending) return;
+            if (examState === 'idle' || examState === 'ended') {
+                start.disabled = examClosing || !loadedFile?.data;
             } else if (examState === 'running') {
                 pause.disabled = false;
                 end.disabled = false;
@@ -31,7 +35,6 @@
                 resume.disabled = false;
                 end.disabled = false;
             }
-            // ended → all stay disabled
         }
 
 
@@ -58,25 +61,20 @@
             return [h, m, sec].map(v => String(v).padStart(2, '0')).join(':');
         }
 
-        let pauseOffset = 0;
-        let pauseStart = null;
-
-        function startTimer() {
+        function startTimer(elapsed, remaining) {
             const timerEl = document.getElementById('elapsedTimer');
-            const statusEl = document.getElementById('examStatusTimer');
-            timerEl.className = 'timer-value running';
-            statusEl.textContent = 'Aktif';
-            statusEl.style.color = 'var(--accent-success)';
-
+            const started = performance.now();
+            const limit = remaining >= 0 ? (elapsed + remaining) * 1000 : Infinity;
             timerInterval = setInterval(() => {
                 if (examState === 'running') {
-                    timerEl.textContent = formatTime(Date.now() - examStartTime - pauseOffset);
+                    timerEl.textContent = formatTime(Math.min(limit, elapsed * 1000 + performance.now() - started));
                 }
             }, 1000);
         }
 
         function stopTimer() {
             clearInterval(timerInterval);
+            timerInterval = null;
         }
 
 

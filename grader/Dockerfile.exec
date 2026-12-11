@@ -1,10 +1,15 @@
-FROM python:3.9-alpine
+FROM mcr.microsoft.com/dotnet/sdk:8.0.302-bookworm-slim@sha256:02fdc848bbda5d57d9211a72c99bd665b421206002d66b8bc2cc0b2297c227fa AS dotnet
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
-RUN apk add --no-cache g++ make wget
-RUN mkdir -p /usr/include/nlohmann && \
-    wget -qO /usr/include/nlohmann/json.hpp \
-    https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends g++ nlohmann-json3-dev libicu72 libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
+COPY --chmod=755 compile-csharp.sh /usr/local/bin/compile-csharp
+RUN ln -s /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
+    && mkdir -p /work
 
-WORKDIR /app
-
-CMD ["python3"]
+ENV DOTNET_ROOT=/usr/share/dotnet DOTNET_PROCESSOR_COUNT=1
+WORKDIR /work
+USER 10001:10001
+CMD ["sleep", "infinity"]
